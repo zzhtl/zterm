@@ -32,3 +32,6 @@ fn main() -> eframe::Result {
     event_loop.run_app(&mut input::NativeApp { app, router })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod live_tests;
