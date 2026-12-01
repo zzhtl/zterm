@@ -19,7 +19,7 @@ use std::{
 use tokio::{runtime::Runtime, sync::oneshot};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Hash, PartialEq)]
 enum Mode {
     Desktop,
     Terminal,
@@ -108,6 +108,32 @@ impl SshForm {
             secret: self.secret.clone(),
         })
     }
+    fn credentials(&mut self, ui: &mut egui::Ui, user_hint: &str) {
+        row(ui, "用户名", &mut self.user, user_hint);
+        let label = if self.key.trim().is_empty() {
+            "密码"
+        } else {
+            "私钥口令"
+        };
+        secret(ui, label, &mut self.secret);
+    }
+    fn options(&mut self, ui: &mut egui::Ui) {
+        row(ui, "SSH 端口", &mut self.port, "22");
+        ui.label("SSH 私钥");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.key)
+                    .hint_text("私钥路径，可留空")
+                    .desired_width(230.),
+            );
+            if ui.button("浏览…").clicked()
+                && let Some(path) = rfd::FileDialog::new().pick_file()
+            {
+                self.key = path.display().to_string();
+            }
+        });
+        ui.end_row();
+    }
     fn show(&mut self, ui: &mut egui::Ui, host_hint: &str, user_hint: &str, has_host: bool) {
         egui::Grid::new("ssh-login")
             .num_columns(2)
@@ -116,31 +142,8 @@ impl SshForm {
                 if has_host {
                     row(ui, "SSH 主机", &mut self.host, host_hint);
                 }
-                row(ui, "SSH 端口", &mut self.port, "22");
-                row(ui, "SSH 用户", &mut self.user, user_hint);
-                ui.label("SSH 私钥");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.key)
-                            .hint_text("私钥路径，可留空")
-                            .desired_width(230.),
-                    );
-                    if ui.button("浏览…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_file()
-                    {
-                        self.key = path.display().to_string();
-                    }
-                });
-                ui.end_row();
-                secret(
-                    ui,
-                    if !self.key.is_empty() {
-                        "私钥口令"
-                    } else {
-                        "SSH 密码"
-                    },
-                    &mut self.secret,
-                );
+                self.credentials(ui, user_hint);
+                self.options(ui);
             });
     }
 }
@@ -226,25 +229,48 @@ impl Form {
             ui.selectable_value(&mut self.mode, Mode::Terminal, "SSH 终端");
         });
         ui.add_space(14.);
-        egui::Grid::new("connection")
+        ui.push_id(self.mode, |ui| {
+            egui::Grid::new("connection")
+                .num_columns(2)
+                .spacing([20., 8.])
+                .show(ui, |ui| {
+                    row(ui, "服务器 IP", &mut self.host, "IP 地址或主机名");
+                    match self.mode {
+                        Mode::Desktop => {
+                            row(ui, "用户名", &mut self.user, "远端账户");
+                            secret(ui, "密码", &mut self.password);
+                        }
+                        Mode::Terminal => self.ssh.credentials(ui, "远端账户"),
+                    }
+                });
+            ui.add_space(12.);
+            ui.collapsing("高级选项", |ui| self.advanced_options(ui));
+        });
+        ui.add_space(18.);
+        ui.add_sized(
+            [140., 35.],
+            egui::Button::new(if self.mode == Mode::Desktop {
+                "连接桌面"
+            } else {
+                "连接终端"
+            }),
+        )
+        .clicked()
+    }
+    fn advanced_options(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("connection-options")
             .num_columns(2)
             .spacing([20., 8.])
-            .show(ui, |ui| {
-                row(ui, "目标主机", &mut self.host, "主机名或 IP 地址");
-                if self.mode == Mode::Desktop {
+            .show(ui, |ui| match self.mode {
+                Mode::Desktop => {
                     row(ui, "RDP 端口", &mut self.rdp_port, "3389");
-                    row(ui, "用户名", &mut self.user, "远端账户");
-                    secret(ui, "密码", &mut self.password);
                     row(ui, "域", &mut self.domain, "可选");
                     ui.label("分辨率");
                     self.res.combo(ui);
                     ui.end_row();
                 }
+                Mode::Terminal => self.ssh.options(ui),
             });
-        if self.mode == Mode::Terminal {
-            ui.push_id("terminal", |ui| self.ssh.show(ui, "", "远端账户", false));
-        }
-        ui.add_space(12.);
         ui.checkbox(&mut self.tunnel, "经 SSH 隧道或跳板连接");
         if self.tunnel {
             ui.push_id("jump", |ui| {
@@ -259,16 +285,6 @@ impl Form {
             ui.add_space(8.);
             self.share_picker(ui);
         }
-        ui.add_space(18.);
-        ui.add_sized(
-            [140., 35.],
-            egui::Button::new(if self.mode == Mode::Desktop {
-                "连接桌面"
-            } else {
-                "连接终端"
-            }),
-        )
-        .clicked()
     }
 }
 enum Content {
@@ -327,7 +343,7 @@ impl App {
     fn connect(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> Result<()> {
         let f = &self.form;
         let host = f.host.trim();
-        ensure!(!host.is_empty(), "请填写目标主机");
+        ensure!(!host.is_empty(), "请填写服务器 IP 或主机名");
         let (s, events) = Session::new(ctx);
         let rt = self.runtime.handle();
         let jump = if f.tunnel {
@@ -746,5 +762,45 @@ fn fonts(ctx: &egui::Context) {
             def.families.entry(family).or_default().push("CJK".into());
         }
         ctx.set_fonts(def);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_connections_show_only_basic_fields_in_both_modes() {
+        let ctx = egui::Context::default();
+        let mut form = Form::default();
+        for (mode, button) in [(Mode::Desktop, "连接桌面"), (Mode::Terminal, "连接终端")] {
+            form.mode = mode;
+            let frame = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| form.show(ui));
+            });
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for label in ["服务器 IP", "用户名", "密码", "高级选项", button] {
+                assert!(labels.contains(&label), "missing {label}");
+            }
+            for option in [
+                "RDP 端口",
+                "SSH 端口",
+                "域",
+                "分辨率",
+                "SSH 私钥",
+                "经 SSH 隧道或跳板连接",
+                "启用目标主机的 SFTP 文件面板",
+                "选择本地共享目录…",
+            ] {
+                assert!(!labels.contains(&option), "{option} should start collapsed");
+            }
+        }
     }
 }
