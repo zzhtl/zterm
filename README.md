@@ -55,6 +55,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 ```
 
+## 发布方式
+
+GitHub Actions 在 Linux、Windows 和 Apple Silicon macOS 运行器上分别执行测试、构建 Release 并打包。向 `main` 推送代码时会运行该流程，也可在 Actions 的 **Build and release** 页面手动触发。三端成功后，流程读取 `Cargo.toml` 的版本号，为新版本发布三个发布包和 `SHA256SUMS`。已公开的版本会保留原有附件。发布下一个版本时同步更新 `Cargo.toml` 和 `Cargo.lock`。
+
 ## 真实服务验证
 
 测试入口在 `src/live_tests.rs`。只在隔离的测试账户与显示器上运行显式标记的集成测试。它们会接受测试主机指纹、写入测试文件，并操作测试显示器的剪贴板。使用独立的应用配置目录。

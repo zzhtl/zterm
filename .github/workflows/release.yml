@@ -1,0 +1,150 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: zterm-linux-x86_64.tar.gz
+          - os: windows-2025
+            target: x86_64-pc-windows-gnu
+            asset: zterm-windows-x64.zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: zterm-macos-arm64.zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux SDK
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y freerdp3-dev pkg-config libwayland-dev libxkbcommon-dev
+
+      - name: Install macOS SDK
+        if: runner.os == 'macOS'
+        run: |
+          brew install freerdp pkgconf
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+
+      - name: Install Windows SDK
+        if: runner.os == 'Windows'
+        id: msys
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-freerdp
+
+      - name: Configure Windows toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: |
+          $sdk = Join-Path $env:MSYS_ROOT ucrt64
+          "FREERDP_DIR=$sdk" >> $env:GITHUB_ENV
+          (Join-Path $sdk bin) >> $env:GITHUB_PATH
+
+      - name: Select native stable Rust
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "stable-$TARGET" --profile minimal
+          rustup default "stable-$TARGET"
+          rustc -vV | grep -Fx "host: $TARGET"
+
+      - name: Test and build release
+        shell: bash
+        run: |
+          cargo test --release --locked
+          cargo build --release --locked
+
+      - name: Package
+        run: python packaging/build.py ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.asset }}
+          path: target/dist/${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: zterm-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify assets and publish the package version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          cd dist
+          assets=(zterm-linux-x86_64.tar.gz zterm-windows-x64.zip zterm-macos-arm64.zip)
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          tar -tzf "${assets[0]}" > /dev/null
+          unzip -tq "${assets[1]}"
+          unzip -tq "${assets[2]}"
+
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | [.draft, .target_commitish] | @tsv")
+          if [[ "$existing" == false$'\t'* ]]; then
+            echo "$tag is already published."
+            exit 0
+          fi
+          if tagged=$(git rev-parse --quiet --verify "refs/tags/$tag^{commit}"); then
+            test "$tagged" = "$GITHUB_SHA"
+          fi
+          if [[ -z "$existing" ]]; then
+            gh release create "$tag" --target "$GITHUB_SHA" --title "zterm $tag" --generate-notes --draft
+          else
+            test "$existing" = true$'\t'"$GITHUB_SHA"
+          fi
+          gh release upload "$tag" "${assets[@]}" SHA256SUMS --clobber
+          gh release edit "$tag" --draft=false
