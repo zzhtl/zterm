@@ -12,7 +12,7 @@ zterm 把远程桌面、交互终端和文件传输放在同一个原生窗口�
 | Windows 10/11 x64 | [zterm-windows-x64.zip](https://github.com/zzhtl/zterm/releases/latest/download/zterm-windows-x64.zip) | 完整解压，双击 `zterm.exe`。将随附的 DLL 保留在同一目录。 |
 | Apple Silicon Mac，macOS 15+ | [zterm-macos-arm64.zip](https://github.com/zzhtl/zterm/releases/latest/download/zterm-macos-arm64.zip) | 先运行 `brew install freerdp`，再解压并打开 `zterm.app`。应用使用本机签名（ad hoc），未进行 Developer ID 公证。 |
 
-在「新建连接」中，选 **远程桌面** 可登录图形桌面，选 **SSH 终端** 可打开远端 Shell。只开放 SSH 端口的桌面主机可以勾选 SSH 隧道，目标机需要已运行 RDP 服务。
+在「新建连接」中填写 **服务器 IP、用户名、密码**，点击「连接桌面」即可。需要命令行时切换到「SSH 终端」，同样只需这三项。服务器地址也支持主机名。RDP 默认端口为 3389，SSH 为 22。自定义端口、私钥、SSH 隧道、分辨率和文件共享可在「高级选项」中设置。
 
 Linux 使用系统的 Vulkan 或 OpenGL 驱动。若精简系统缺少运行依赖，Ubuntu 24.04 可安装发行版更新源的 `libfreerdp-client3-3`。H.264 会话需要 FreeRDP SDK 本身带有 H.264 解码支持。X11 上使用软件 GPU 时，桌面画面通过 X11 子窗口只更新变化区域。Wayland 上使用 wgpu。中文界面优先使用系统的中文字体，Linux 可安装 Noto Sans CJK。
 
@@ -26,7 +26,7 @@ Linux 使用系统的 Vulkan 或 OpenGL 驱动。若精简系统缺少运行依�
 
 服务端准备步骤见 [Microsoft 远程桌面](https://learn.microsoft.com/windows-server/remote/remote-desktop-services/remotepc/remote-desktop-allow-access)、[xrdp](https://github.com/neutrinolabs/xrdp) 和 [macrdp](https://github.com/clintcan/macrdp)。
 
-在「新建连接」中选择桌面或终端，填写目标地址和账户。启用 SSH 隧道时，分别填写跳板账户和目标账户。同机隧道可以使用相同主机名。第一次连接会展示 SSH 主机密钥或不受系统 CA 信任的 RDP 证书指纹，核对后可保存。更换密钥或证书时，应先核对新的服务器身份。SSH 主机记录在应用配置目录的 `known_hosts`，RDP 证书由 FreeRDP 管理。隧道模式使用目标主机名和端口进行 RDP 身份校验。
+只开放 SSH 端口的桌面主机可以通过 SSH 隧道连接，目标机需要已运行 RDP 服务。在「高级选项」中启用隧道，分别填写跳板账户和目标账户。同机隧道可以使用相同主机名。第一次连接会展示 SSH 主机密钥或不受系统 CA 信任的 RDP 证书指纹，核对后可保存。更换密钥或证书时，应先核对新的服务器身份。SSH 主机记录在应用配置目录的 `known_hosts`，RDP 证书由 FreeRDP 管理。隧道模式使用目标主机名和端口进行 RDP 身份校验。
 
 桌面默认按视图区实际像素请求分辨率，也可以选 720p、1080p、1440p 或 4K。底栏显示远端的实际尺寸。对于未提供动态显示通道的服务端，窗口按比例缩放。旧版 xrdp 如果在调整尺寸时中断协议协商，客户端会按所请求的尺寸重连一次，随后使用本地缩放。
 
