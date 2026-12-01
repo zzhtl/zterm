@@ -1,0 +1,45 @@
+[package]
+name = "zterm"
+version = "0.1.0"
+edition = "2024"
+description = "Native RDP desktop, SSH terminal and file transfer client"
+
+[dependencies]
+alacritty_terminal = "0.26"
+anyhow = "1"
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+crossbeam-channel = "0.5"
+directories = "6"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+parking_lot = "0.12"
+rfd = "0.15"
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+russh-sftp = "2.1"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt-multi-thread", "sync", "time", "macros"] }
+winit = "0.30"
+zeroize = "1"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[profile.dev]
+debug = 1
+
+[dependencies.tokio-util]
+version = "0.7"
+features = ["rt"]
+
+[dependencies.image]
+version = "0.25"
+default-features = false
+features = ["bmp"]
+
+[dependencies.wgpu]
+version = "27"
+default-features = false
+features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
