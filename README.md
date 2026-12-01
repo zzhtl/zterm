@@ -4,13 +4,13 @@ zterm 把远程桌面、交互终端和文件传输放在同一个原生窗口�
 
 ## 下载与启动
 
-发布包和 `SHA256SUMS` 随版本提供，可在 [GitHub Releases](https://github.com/zzhtl/zterm/releases) 下载。
+选择下表中与你的系统匹配的发布包。版本说明和校验值见 [最新 Release](https://github.com/zzhtl/zterm/releases/latest) 和 [SHA256SUMS](https://github.com/zzhtl/zterm/releases/latest/download/SHA256SUMS)。
 
 | 本机系统 | 发布包 | 启动方式 |
 | --- | --- | --- |
-| Ubuntu 24.04 x86-64 | `zterm-linux-x86_64.tar.gz` | 解压后进入目录，运行 `./zterm`。其他桌面 Linux 可从源码构建。 |
-| Windows 10/11 x64 | `zterm-windows-x64.zip` | 完整解压，双击 `zterm.exe`。将随附的 DLL 保留在同一目录。 |
-| Apple Silicon Mac，macOS 15+ | `zterm-macos-arm64.zip` | 先运行 `brew install freerdp`，再解压并打开 `zterm.app`。应用使用本机签名（ad hoc），未进行 Developer ID 公证。 |
+| Ubuntu 24.04 x86-64 | [zterm-linux-x86_64.tar.gz](https://github.com/zzhtl/zterm/releases/latest/download/zterm-linux-x86_64.tar.gz) | 解压后进入目录，运行 `./zterm`。其他桌面 Linux 可从源码构建。 |
+| Windows 10/11 x64 | [zterm-windows-x64.zip](https://github.com/zzhtl/zterm/releases/latest/download/zterm-windows-x64.zip) | 完整解压，双击 `zterm.exe`。将随附的 DLL 保留在同一目录。 |
+| Apple Silicon Mac，macOS 15+ | [zterm-macos-arm64.zip](https://github.com/zzhtl/zterm/releases/latest/download/zterm-macos-arm64.zip) | 先运行 `brew install freerdp`，再解压并打开 `zterm.app`。应用使用本机签名（ad hoc），未进行 Developer ID 公证。 |
 
 在「新建连接」中，选 **远程桌面** 可登录图形桌面，选 **SSH 终端** 可打开远端 Shell。只开放 SSH 端口的桌面主机可以勾选 SSH 隧道，目标机需要已运行 RDP 服务。
 
@@ -77,9 +77,9 @@ cargo test --locked rdp_input_to_decoded_pixel -- --ignored --nocapture
 
 要包含窗口呈现时间，可在隔离的 X11 客户端显示器上编译 `tests/fixtures/window_latency.c`（链接 `-lX11 -lXtst`），连接该测试桌面，并以黑白方块内部的本地屏幕坐标为参数运行。它发送 64 次按键并读取客户端实际窗口像素。物理键盘、显示器扫描输出及面板响应时间需通过高速录像另测。
 
-### 本次验收记录
+### v0.1.0 验收记录
 
-Ubuntu 24.04 x86-64 上使用本地 OpenSSH 和独立的 xrdp 0.9.24 / xorgxrdp 图形会话。服务端输出 1920×1080，客户端为 Xvfb 中的 zterm Release 窗口。下面按窗口实际显示的黑白变化计时。每组包含 64 次按键，另外预热两次。受载测试期间，另一个 zterm 测试会话持续进行 50 MiB + 1 字节的 SFTP 往返传输。
+Ubuntu 24.04 x86-64 上使用本地 OpenSSH 和独立的 xrdp 0.9.24 / xorgxrdp 图形会话。服务端输出 1920×1080，客户端为 Xvfb 中的 zterm Release 窗口。下面按窗口实际显示的黑白变化计时。每组包含 64 次按键，另外预热两次。受载测试期间，另一个 zterm 测试会话持续进行 50 MiB + 1 字节的 SFTP 往返传输。[v0.1.0 发行页](https://github.com/zzhtl/zterm/releases/tag/v0.1.0)
 
 | 路径 | 窗口 P50 | 窗口 P95 |
 | --- | ---: | ---: |
