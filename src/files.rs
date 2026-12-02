@@ -1,154 +1,19 @@
-use crate::{
-    rdp::clipboard::{FILE_LIMIT, safe_name},
-    session::{Progress, Session},
-    ssh,
-};
-use anyhow::{Context, Result, bail, ensure};
+mod transfer;
+use crate::{session::Session, ssh};
+use anyhow::{Context, Result};
 use eframe::egui;
-use russh_sftp::{client::SftpSession, protocol::OpenFlags};
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-use tokio::{
-    fs,
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    runtime::Handle,
-    sync::mpsc,
-};
-
+use russh_sftp::client::SftpSession;
+use std::{ffi::OsString, path::PathBuf};
+use tokio::{fs, runtime::Handle, sync::mpsc};
+pub use transfer::{download, upload};
 pub async fn sftp(connection: &ssh::Connection) -> Result<SftpSession> {
     let channel = connection.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
     Ok(SftpSession::new(channel.into_stream()).await?)
 }
 
-async fn copy_stream(
-    mut src: impl AsyncRead + Unpin,
-    mut dst: impl AsyncWrite + Unpin,
-    task: &Progress,
-) -> Result<()> {
-    let mut buffer = vec![0u8; 128 * 1024];
-    let mut done = 0;
-    loop {
-        let n = tokio::select! { _=task.cancel.cancelled()=>bail!("已取消"),r=src.read(&mut buffer)=>r? };
-        if n == 0 {
-            break;
-        }
-        done += n as u64;
-        ensure!(done <= task.total, "源文件大小已变更");
-        tokio::select! { _=task.cancel.cancelled()=>bail!("已取消"),r=dst.write_all(&buffer[..n])=>r? };
-        task.update(done);
-    }
-    ensure!(done == task.total, "源文件传输不完整");
-    dst.flush().await?;
-    dst.shutdown().await?;
-    Ok(())
-}
 fn child(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
-}
-
-pub async fn upload(
-    sftp: &SftpSession,
-    local: &Path,
-    dir: &str,
-    clipboard: bool,
-    session: &Session,
-) -> Result<()> {
-    let name = local
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("无效的文件名")?;
-    safe_name(name)?;
-    let mut src = fs::File::open(local).await?;
-    let meta = src.metadata().await?;
-    ensure!(meta.is_file(), "请选择普通文件");
-    ensure!(
-        !clipboard || meta.len() <= FILE_LIMIT,
-        "剪贴板单文件上限为 50 MiB，请使用上传按钮"
-    );
-    let dest = child(dir, name);
-    ensure!(
-        !sftp.try_exists(&dest).await?,
-        "远端已存在同名文件 · {name}"
-    );
-    let token = tempfile::Builder::new()
-        .prefix(".zterm-")
-        .suffix(".part")
-        .tempfile()?;
-    let temp = child(
-        dir,
-        &token
-            .path()
-            .file_name()
-            .context("临时文件名")?
-            .to_string_lossy(),
-    );
-    let mut output = sftp
-        .open_with_flags(
-            &temp,
-            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
-        )
-        .await?;
-    let task = Progress::new(session, format!("上传 · {name}"), meta.len());
-    let result = async {
-        copy_stream(&mut src, &mut output, &task).await?;
-        // SFTP v3 RENAME publishes the completed file and fails if the target exists.
-        sftp.rename(&temp, &dest).await?;
-        anyhow::Ok(())
-    }
-    .await;
-    if let Err(err) = &result {
-        drop(output);
-        let cleanup = sftp.remove_file(&temp).await;
-        task.finish(match cleanup {
-            Ok(_) => err.to_string(),
-            Err(e) => format!("{err} · 临时文件 {temp} 清理失败 · {e}"),
-        });
-    } else {
-        task.finish("已完成");
-    }
-    result
-}
-pub async fn download(
-    sftp: &SftpSession,
-    remote: &str,
-    dir: &Path,
-    clipboard: bool,
-    session: &Session,
-) -> Result<()> {
-    let name = remote.rsplit('/').next().context("无效的文件名")?;
-    safe_name(name)?;
-    let mut src = sftp.open(remote).await?;
-    let meta = src.metadata().await?;
-    ensure!(meta.file_type().is_file(), "请选择普通文件");
-    let size = meta.size.context("服务器未提供文件大小")?;
-    ensure!(
-        !clipboard || size <= FILE_LIMIT,
-        "剪贴板单文件上限为 50 MiB，请使用下载按钮"
-    );
-    let dest = dir.join(name);
-    ensure!(!dest.try_exists()?, "本地已存在同名文件 · {name}");
-    let tmp = tempfile::Builder::new()
-        .prefix(".zterm-")
-        .suffix(".part")
-        .tempfile_in(dir)?;
-    let mut out = fs::File::from_std(tmp.reopen()?);
-    let task = Progress::new(session, format!("下载 · {name}"), size);
-    let result = async {
-        copy_stream(&mut src, &mut out, &task).await?;
-        drop(out);
-        tmp.persist_noclobber(dest)?;
-        anyhow::Ok(())
-    }
-    .await;
-    task.finish(match &result {
-        Ok(_) => "已完成".into(),
-        Err(e) => e.to_string(),
-    });
-    result
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -161,16 +26,20 @@ struct Listing {
     path: String,
     entries: Vec<Entry>,
 }
+enum LocalAction {
+    Browse(PathBuf),
+    Refresh,
+}
 enum Action {
-    Local(PathBuf),
     Remote(String),
+    Refresh,
     Upload(Vec<PathBuf>, String, bool),
     Download(String, PathBuf, bool),
 }
 enum Reply {
     Local(PathBuf, Vec<Entry>),
     Remote(Listing),
-    Ready,
+    Unavailable(String),
     Refresh,
     Error(String),
 }
@@ -214,6 +83,42 @@ fn sort(entries: &mut [Entry]) {
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
 }
 
+fn session_error(error: &anyhow::Error) -> bool {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    match error.downcast_ref::<Error>() {
+        Some(Error::Status(status)) => matches!(
+            status.status_code,
+            StatusCode::ConnectionLost | StatusCode::NoConnection
+        ),
+        Some(
+            Error::IO(_) | Error::Timeout | Error::UnexpectedBehavior(_) | Error::UnexpectedPacket,
+        ) => true,
+        _ => false,
+    }
+}
+
+pub enum Access {
+    Terminal(ssh::Connection),
+    Desktop {
+        route: crate::rdp::Route,
+        login: ssh::Login,
+    },
+}
+impl Access {
+    async fn open(&self, session: &Session) -> Result<(ssh::Connection, SftpSession)> {
+        let ssh = match self {
+            Self::Terminal(ssh) => ssh.clone(),
+            Self::Desktop { route, login } => route
+                .files(login, session)
+                .await
+                .with_context(|| format!("目标主机 SSH {}:{}", login.host, login.port))?,
+        };
+        let channel = sftp(&ssh).await.context("打开 SFTP 子系统失败")?;
+        Ok((ssh, channel))
+    }
+}
+
 pub enum Shortcut {
     Copy,
     Paste,
@@ -222,6 +127,7 @@ pub struct FilePanel {
     pub keyboard: crossbeam_channel::Sender<Shortcut>,
     shortcuts: crossbeam_channel::Receiver<Shortcut>,
     actions: mpsc::UnboundedSender<Action>,
+    local_actions: mpsc::UnboundedSender<LocalAction>,
     replies: crossbeam_channel::Receiver<Reply>,
     local: PathBuf,
     left: Vec<Entry>,
@@ -237,45 +143,127 @@ pub struct FilePanel {
 impl FilePanel {
     pub fn start(
         runtime: &Handle,
+        workers: &tokio_util::task::TaskTracker,
         session: Session,
-        connect: impl Future<Output = Result<ssh::Connection>> + Send + 'static,
+        access: impl Future<Output = Result<Access>> + Send + 'static,
     ) -> Self {
         let local = directories::BaseDirs::new()
             .map(|d| d.home_dir().to_owned())
             .unwrap_or_else(|| ".".into());
         let (actions, mut input) = mpsc::unbounded_channel();
         let (send, replies) = crossbeam_channel::unbounded();
+        let (local_actions, mut local_input) = mpsc::unbounded_channel::<LocalAction>();
+        let mut local_dir = local.clone();
         let ui = session.ui.clone();
-        let notify = move |r| {
-            let _ = send.send(r);
-            ui.request_repaint();
-        };
-        let stop = session.stop.clone();
+        let local_tx = send.clone();
         runtime.spawn(async move {
-            let connected=tokio::select!{
-                _=stop.cancelled()=>return,
-                result=async {let ssh=connect.await?;let fs=sftp(&ssh).await?;anyhow::Ok((ssh,fs))}=>result,
-            };
-            let (_connection,fs)=match connected {Ok(pair)=>pair,Err(e)=>{notify(Reply::Error(format!("SFTP · {e:#}")));return;}};
-            let fs=Arc::new(fs);notify(Reply::Ready);
-            loop {
-                let cmd=tokio::select!{_=stop.cancelled()=>break,cmd=input.recv()=>match cmd {Some(c)=>c,None=>break}};
-                // Transfers run off both the UI and the interactive terminal task.
-                let result=match cmd {
-                    Action::Local(p)=>local_list(p).await, Action::Remote(p)=>remote_list(&fs,&p).await,
-                    Action::Upload(paths,to,clip)=>async {
-                        for path in paths {upload(&fs,&path,&to,clip,&session).await?;} Ok(Reply::Refresh)
-                    }.await,
-                    Action::Download(from,to,clip)=>download(&fs,&from,&to,clip,&session).await.map(|_|Reply::Refresh)
+            while let Some(action) = local_input.recv().await {
+                let path = match action {
+                    LocalAction::Browse(path) => path,
+                    LocalAction::Refresh => local_dir.clone(),
                 };
-                notify(result.unwrap_or_else(|e|Reply::Error(format!("{e:#}"))));
+                let result = local_list(path)
+                    .await
+                    .unwrap_or_else(|e| Reply::Error(format!("本地目录 · {e:#}")));
+                if let Reply::Local(path, _) = &result {
+                    local_dir.clone_from(path);
+                }
+                if local_tx.send(result).is_err() {
+                    break;
+                }
+                ui.request_repaint();
             }
         });
+        let ui = session.ui.clone();
+        let notify = move |reply| {
+            let _ = send.send(reply);
+            ui.request_repaint();
+        };
+        workers.spawn_on(
+            async move {
+                let access = tokio::select! {
+                    _ = session.stop.cancelled() => {
+                        notify(Reply::Unavailable("远端会话已结束".into()));return;
+                    },
+                    resolved = access => match resolved {
+                        Ok(access) => access,
+                        Err(e) => { notify(Reply::Unavailable(e.to_string())); return; }
+                    }
+                };
+                let mut link: Option<(ssh::Connection, SftpSession)> = None;
+                let mut remote_dir = String::from(".");
+                loop {
+                    let next = tokio::select! {
+                        _=session.stop.cancelled()=>break,
+                        command=input.recv()=>command,
+                    };
+                    let Some(action) = next else {
+                        break;
+                    };
+                    if link.as_ref().is_none_or(|(conn, _)| conn.is_closed()) {
+                        if !matches!(action, Action::Remote(_) | Action::Refresh) {
+                            notify(Reply::Unavailable("SFTP 已断开，请刷新后再传输".into()));
+                            continue;
+                        }
+                        let opened = tokio::select! {
+                            _=session.stop.cancelled()=>break,
+                            opened=access.open(&session)=>opened,
+                        };
+                        match opened {
+                            Ok(pair) => link = Some(pair),
+                            Err(e) => {
+                                notify(Reply::Unavailable(format!("远端 SFTP 不可用 · {e:#}")));
+                                continue;
+                            }
+                        }
+                    }
+                    let Some((connection, fs)) = &link else {
+                        continue;
+                    };
+                    let result = match action {
+                        Action::Remote(path) => remote_list(fs, &path).await,
+                        Action::Refresh => remote_list(fs, &remote_dir).await,
+                        Action::Upload(paths, to, clip) => {
+                            async {
+                                for p in paths {
+                                    upload(fs, &p, &to, clip, &session).await?;
+                                }
+                                Ok(Reply::Refresh)
+                            }
+                            .await
+                        }
+                        Action::Download(from, to, clip) => {
+                            download(fs, &from, &to, clip, &session)
+                                .await
+                                .map(|_| Reply::Refresh)
+                        }
+                    };
+                    match result {
+                        Ok(reply) => {
+                            if let Reply::Remote(listing) = &reply {
+                                remote_dir.clone_from(&listing.path);
+                            }
+                            notify(reply);
+                        }
+                        Err(e) if connection.is_closed() || session_error(&e) => {
+                            link = None;
+                            notify(Reply::Unavailable(format!(
+                                "SFTP 请求失败，点击刷新重连 · {e:#}"
+                            )));
+                        }
+                        Err(e) => notify(Reply::Error(format!("{e:#}"))),
+                    }
+                }
+                notify(Reply::Unavailable("远端会话已结束".into()));
+            },
+            runtime,
+        );
         let (keyboard, shortcuts) = crossbeam_channel::unbounded();
         let panel = Self {
             keyboard,
             shortcuts,
             actions,
+            local_actions,
             replies,
             local: local.clone(),
             left: vec![],
@@ -290,30 +278,42 @@ impl FilePanel {
             ready: false,
             message: "正在连接 SFTP…".into(),
         };
-        panel.send(Action::Local(local));
+        panel.browse_local(local);
         panel.send(Action::Remote(".".into()));
         panel
     }
     fn send(&self, a: Action) {
         let _ = self.actions.send(a);
     }
+    fn browse_local(&self, path: PathBuf) {
+        let _ = self.local_actions.send(LocalAction::Browse(path));
+    }
     fn refresh(&self) {
-        self.send(Action::Local(self.local.clone()));
-        self.send(Action::Remote(self.remote.path.clone()));
+        // Each worker resolves Refresh after any previously queued directory change.
+        let _ = self.local_actions.send(LocalAction::Refresh);
+        self.send(Action::Refresh);
     }
     fn local_selection(&self) -> Option<PathBuf> {
         self.left_selection
             .and_then(|i| self.left.get(i))
-            .filter(|e| !e.dir)
             .map(|e| self.local.join(&e.name))
     }
     fn remote_selection(&self) -> Option<String> {
         self.right_selection
             .and_then(|i| self.remote.entries.get(i))
-            .filter(|e| !e.dir)
             .map(|e| child(&self.remote.path, &e.name.to_string_lossy()))
     }
     fn copy(&mut self) -> Result<()> {
+        let selected = if self.active_remote {
+            self.right_selection
+                .and_then(|i| self.remote.entries.get(i))
+        } else {
+            self.left_selection.and_then(|i| self.left.get(i))
+        };
+        anyhow::ensure!(
+            !selected.is_some_and(|e| e.dir),
+            "文件夹请使用上传或下载按钮"
+        );
         if self.active_remote {
             self.copied_remote = Some(self.remote_selection().context("请先选中远端文件")?);
         } else {
@@ -336,21 +336,18 @@ impl FilePanel {
         }
         Ok(())
     }
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        while let Ok(key) = self.shortcuts.try_recv() {
-            let result = match key {
-                Shortcut::Copy => self.copy(),
-                Shortcut::Paste => self.paste(),
-            };
-            if let Err(e) = result {
-                self.message = e.to_string();
-            }
-        }
+    pub fn discard_shortcuts(&self) {
+        while self.shortcuts.try_recv().is_ok() {}
+    }
+
+    pub fn poll(&mut self) {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
-                Reply::Ready => {
-                    self.ready = true;
-                    self.message.clear();
+                Reply::Unavailable(e) => {
+                    self.ready = false;
+                    self.message = e;
+                    self.right_selection = None;
+                    self.remote.entries.clear();
                 }
                 Reply::Local(p, l) => {
                     self.local = p;
@@ -358,6 +355,8 @@ impl FilePanel {
                     self.left_selection = None;
                 }
                 Reply::Remote(l) => {
+                    self.ready = true;
+                    self.message.clear();
                     self.remote = l;
                     self.right_selection = None;
                 }
@@ -365,10 +364,22 @@ impl FilePanel {
                 Reply::Error(e) => self.message = e,
             }
         }
+    }
+    pub fn show(&mut self, ui: &mut egui::Ui, live: bool) {
+        while let Ok(key) = self.shortcuts.try_recv() {
+            let result = match key {
+                Shortcut::Copy => self.copy(),
+                Shortcut::Paste if live && self.ready => self.paste(),
+                Shortcut::Paste => continue,
+            };
+            if let Err(e) = result {
+                self.message = e.to_string();
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    self.local_selection().is_some(),
+                    live && self.ready && self.local_selection().is_some(),
                     egui::Button::new("上传 →"),
                 )
                 .clicked()
@@ -378,7 +389,7 @@ impl FilePanel {
             }
             if ui
                 .add_enabled(
-                    self.remote_selection().is_some(),
+                    live && self.ready && self.remote_selection().is_some(),
                     egui::Button::new("← 下载"),
                 )
                 .clicked()
@@ -386,10 +397,10 @@ impl FilePanel {
             {
                 self.send(Action::Download(p, self.local.clone(), false));
             }
-            let copy = ui.button("复制").clicked()
-                || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-            let paste = ui.button("粘贴到当前栏").clicked()
-                || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            let copy = ui.button("复制").clicked();
+            let paste = ui
+                .add_enabled(live && self.ready, egui::Button::new("粘贴到当前栏"))
+                .clicked();
             if copy && let Err(e) = self.copy() {
                 self.message = e.to_string();
             }
@@ -399,7 +410,7 @@ impl FilePanel {
             if ui.button("本地目录…").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
             {
-                self.send(Action::Local(p));
+                self.browse_local(p);
             }
             if ui.button("刷新").clicked() {
                 self.refresh();
@@ -417,12 +428,15 @@ impl FilePanel {
                     self.local.display().to_string()
                 };
                 ui.horizontal(|ui| {
-                    if ui.button("↑").clicked() {
+                    if ui
+                        .add_enabled(!remote || (live && self.ready), egui::Button::new("↑"))
+                        .clicked()
+                    {
                         self.active_remote = remote;
                         if remote {
                             self.send(Action::Remote(child(&path, "..")));
                         } else if let Some(p) = self.local.parent() {
-                            self.send(Action::Local(p.into()));
+                            self.browse_local(p.into());
                         }
                     }
                     if ui
@@ -455,13 +469,16 @@ impl FilePanel {
                         for i in rows {
                             let e = &entries[i];
                             let label = if e.dir {
-                                format!("▸ {}", e.name.to_string_lossy())
+                                format!("{}/", e.name.to_string_lossy())
                             } else {
                                 e.name.to_string_lossy().into_owned()
                             };
-                            let row = ui
-                                .selectable_label(*selected == Some(i), label)
-                                .on_hover_text(format!("{} B", e.size));
+                            let row = ui.selectable_label(*selected == Some(i), label);
+                            let row = if e.dir {
+                                row.on_hover_text("双击进入目录")
+                            } else {
+                                row.on_hover_text(format!("{} B", e.size))
+                            };
                             if row.clicked() {
                                 self.active_remote = remote;
                                 *selected = Some(i);
@@ -479,10 +496,151 @@ impl FilePanel {
                             &name.to_string_lossy(),
                         )));
                     } else {
-                        self.send(Action::Local(self.local.join(name)));
+                        self.browse_local(self.local.join(name));
                     }
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a loopback OpenSSH fixture with ZTERM_TEST_REMOTE_DIR on the same filesystem"]
+    fn background_transfer_navigation_and_shutdown_cleanup() -> Result<()> {
+        use crate::live_tests::{ssh_login, test_session};
+        use std::time::Duration;
+        use tokio_util::task::TaskTracker;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
+        let workers = TaskTracker::new();
+        let session = test_session();
+        let fixture = tempfile::tempdir_in(std::env::var("ZTERM_TEST_REMOTE_DIR")?)?;
+        let old = fixture.path().display().to_string();
+        let next = fixture.path().join("next");
+        std::fs::create_dir(&next)?;
+        let small = tempfile::NamedTempFile::new()?;
+        let large = tempfile::NamedTempFile::new()?;
+        large.as_file().set_len(64 * 1024 * 1024)?;
+        let panel = runtime.block_on(async {
+            let connection = ssh::connect(&ssh_login()?, None, &session).await?;
+            let mut panel =
+                FilePanel::start(&Handle::current(), &workers, session.clone(), async move {
+                    Ok(Access::Terminal(connection))
+                });
+            panel.send(Action::Remote(old.clone()));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    panel.poll();
+                    if panel.ready && panel.remote.path == old {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            panel.send(Action::Upload(
+                vec![small.path().into()],
+                old.clone(),
+                false,
+            ));
+            panel.send(Action::Remote(next.display().to_string()));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while panel.replies.len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            panel.poll();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(Reply::Remote(list)) = panel.replies.try_recv() {
+                        anyhow::ensure!(
+                            list.path == next.display().to_string(),
+                            "transfer refresh undid navigation"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            Ok::<_, anyhow::Error>(panel)
+        })?;
+        panel.send(Action::Upload(vec![large.path().into()], old, false));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::fs::read_dir(fixture.path())?.flatten().any(|entry| {
+                entry.file_name().to_string_lossy().ends_with(".part")
+                    && entry.metadata().is_ok_and(|m| m.len() > 0)
+            }) {
+                break;
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "upload did not start");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        session.stop.cancel();
+        drop(panel);
+        workers.close();
+        runtime.block_on(workers.wait());
+        drop(runtime);
+        anyhow::ensure!(
+            !std::fs::read_dir(fixture.path())?
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".part")),
+            "partial upload left on exit"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_browsing_survives_unavailable_sftp() {
+        let session = Session::new(&Default::default()).0;
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("目录");
+        fs::create_dir(&folder).await.unwrap();
+        let panel = FilePanel::start(
+            &Handle::current(),
+            &tokio_util::task::TaskTracker::new(),
+            session,
+            async { anyhow::bail!("fixture unavailable") },
+        );
+        panel.browse_local(tmp.path().into());
+        let mut offline = false;
+        let mut listed = false;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !offline || !listed {
+                while let Ok(reply) = panel.replies.try_recv() {
+                    match reply {
+                        Reply::Local(path, entries) if path == tmp.path() => {
+                            listed = entries.iter().any(|e| e.name == "目录" && e.dir)
+                        }
+                        Reply::Unavailable(_) => offline = true,
+                        _ => (),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        panel.browse_local(folder.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(Reply::Local(path, _)) = panel.replies.try_recv()
+                    && path == folder
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

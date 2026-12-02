@@ -2,6 +2,7 @@
 #include <freerdp/config.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/error.h>
+#include <freerdp/redirection.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/transport_io.h>
 #include <winpr/synch.h>
@@ -91,8 +92,8 @@ static void post_disconnect(freerdp* instance) {
 static DWORD verify_certificate(freerdp* instance, const char* host, UINT16 port, const char* cn,
                                 const char* subject, const char* issuer, const char* fingerprint,
                                 DWORD flags) {
-    (void)host; (void)port; (void)cn; (void)issuer; (void)flags;
-    return z_verify(((ZContext*)instance->context)->rust, fingerprint, subject) ? 1 : 0;
+    (void)cn; (void)issuer; (void)flags;
+    return z_verify(((ZContext*)instance->context)->rust, host, port, fingerprint, subject) ? 1 : 0;
 }
 
 static DWORD changed_certificate(freerdp* i, const char* host, UINT16 port, const char* cn,
@@ -104,8 +105,39 @@ static DWORD changed_certificate(freerdp* i, const char* host, UINT16 port, cons
 }
 
 static int tunnel_connect(rdpContext* base, rdpSettings* s, const char* host, int port, DWORD ms) {
-    (void)s; (void)host; (void)port; (void)ms;
-    return z_tunnel_socket(((ZContext*)base)->rust);
+    (void)s; (void)ms;
+    return z_tunnel_socket(((ZContext*)base)->rust, host, port);
+}
+
+/* FreeRDP normally checks redirected hostnames in the client's DNS. For
+ * SSH direct-tcpip the jump host resolves names. If only names were offered
+ * and none was selected, retain the broker's name for TCP, NLA and TLS. */
+static BOOL tunnel_redirect(freerdp* instance) {
+    ZContext* c = (ZContext*)instance->context;
+    rdpSettings* settings = instance->context->settings;
+    UINT32 flags = freerdp_settings_get_uint32(settings, FreeRDP_RedirectionFlags);
+    if (!(flags & (LB_LOAD_BALANCE_INFO | LB_TARGET_NET_ADDRESS))) {
+        const char* selected = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+        const char* fqdn = (flags & LB_TARGET_FQDN) ?
+            freerdp_settings_get_string(settings, FreeRDP_RedirectionTargetFQDN) : NULL;
+        const char* netbios = (flags & LB_TARGET_NETBIOS_NAME) ?
+            freerdp_settings_get_string(settings, FreeRDP_RedirectionTargetNetBiosName) : NULL;
+        const char* name = (fqdn && *fqdn) ? fqdn : netbios;
+        BOOL already_selected = selected &&
+            ((fqdn && !strcmp(selected, fqdn)) || (netbios && !strcmp(selected, netbios)));
+        if (!already_selected && name && *name &&
+            !freerdp_settings_set_string(settings, FreeRDP_ServerHostname, name))
+            return FALSE;
+    }
+    return c->native_redirect ? c->native_redirect(instance) : TRUE;
+}
+
+/* Consume the actual socket opened during route selection. FreeRDP may need a new
+ * socket for a subsequent negotiation; then use its original transport callback. */
+static int prepared_connect(rdpContext* base, rdpSettings* s, const char* host, int port, DWORD ms) {
+    ZContext* c = (ZContext*)base;
+    int fd = z_take_socket(c->rust, host, port);
+    return (fd >= 0) ? fd : c->native_tcp(base, s, host, port, ms);
 }
 
 void z_free(ZContext* c) {
@@ -154,8 +186,13 @@ ZContext* z_new(void* rust, const ZConfig* opts) {
         if (!freerdp_client_add_device_channel(s, 3, drive)) goto error;
     }
     if (opts->tunnel) {
+        c->native_redirect = i->Redirect;
+        i->Redirect = tunnel_redirect;
+    }
+    if (opts->tunnel || opts->prepared) {
         rdpTransportIo io = *freerdp_get_io_callbacks(base);
-        io.TCPConnect = tunnel_connect;
+        c->native_tcp = io.TCPConnect;
+        io.TCPConnect = opts->tunnel ? tunnel_connect : prepared_connect;
         if (!freerdp_set_io_callbacks(base, &io)) goto error;
     }
     return c;
@@ -171,10 +208,8 @@ void z_wake_free(void* wake) { CloseHandle(wake); }
 int z_connect(ZContext* c) { return freerdp_connect(c->client.context.instance); }
 void z_abort(ZContext* c) { (void)freerdp_abort_connect_context(&c->client.context); }
 void z_disconnect(ZContext* c) { (void)freerdp_disconnect(c->client.context.instance); }
-const char* z_error(ZContext* c) {
-    UINT32 code = freerdp_get_last_error(&c->client.context);
-    return code ? freerdp_get_last_error_string(code) : "RDP peer closed the session or sent an unexpected update";
-}
+uint32_t z_error_code(ZContext* c) { return freerdp_get_last_error(&c->client.context); }
+uint32_t z_server_error(ZContext* c) { return freerdp_error_info(c->client.context.instance); }
 
 int z_reactivating(ZContext* c) {
     CONNECTION_STATE state = freerdp_get_state(&c->client.context);

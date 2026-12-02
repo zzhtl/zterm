@@ -14,6 +14,10 @@ zterm 把远程桌面、交互终端和文件传输放在同一个原生窗口�
 
 在「新建连接」中填写 **服务器 IP、用户名、密码**，点击「连接桌面」即可。需要命令行时切换到「SSH 终端」，同样只需这三项。服务器地址也支持主机名。RDP 默认端口为 3389，SSH 为 22。自定义端口、私钥、SSH 隧道、分辨率和文件共享可在「高级选项」中设置。
 
+窗口顶部的**主机下拉列表**可以在已打开的桌面和终端间切换。选择「新建连接」打开另一台主机。切换时原会话继续运行，上传、下载和已开始的剪贴板文件传输也会继续。切回来可继续使用同一终端 Shell、桌面和文件面板。只有「断开」会关闭当前连接。
+
+成功连接的主机会出现在「最近连接」。重启后可以选中记录，补充密码或私钥口令再连接。记录存放在用户配置目录的 `zterm/hosts.json`，保存协议、地址、账户及非敏感连接选项。密码、私钥口令和本地共享目录授权不会写入记录。后台主机的剪贴板更新会等到切回时显示。跨主机粘贴可在目标桌面使用 Ctrl+V。
+
 Linux 使用系统的 Vulkan 或 OpenGL 驱动。若精简系统缺少运行依赖，Ubuntu 24.04 可安装发行版更新源的 `libfreerdp-client3-3`。H.264 会话需要 FreeRDP SDK 本身带有 H.264 解码支持。X11 上使用软件 GPU 时，桌面画面通过 X11 子窗口只更新变化区域。Wayland 上使用 wgpu。中文界面优先使用系统的中文字体，Linux 可安装 Noto Sans CJK。
 
 ## 连接远端
@@ -26,7 +30,15 @@ Linux 使用系统的 Vulkan 或 OpenGL 驱动。若精简系统缺少运行依�
 
 服务端准备步骤见 [Microsoft 远程桌面](https://learn.microsoft.com/windows-server/remote/remote-desktop-services/remotepc/remote-desktop-allow-access)、[xrdp](https://github.com/neutrinolabs/xrdp) 和 [macrdp](https://github.com/clintcan/macrdp)。
 
-只开放 SSH 端口的桌面主机可以通过 SSH 隧道连接，目标机需要已运行 RDP 服务。在「高级选项」中启用隧道，分别填写跳板账户和目标账户。同机隧道可以使用相同主机名。第一次连接会展示 SSH 主机密钥或不受系统 CA 信任的 RDP 证书指纹，核对后可保存。更换密钥或证书时，应先核对新的服务器身份。SSH 主机记录在应用配置目录的 `known_hosts`，RDP 证书由 FreeRDP 管理。隧道模式使用目标主机名和端口进行 RDP 身份校验。
+桌面会先直连目标 RDP 端口。如果 TCP 连接被拒绝、超时或目标网络不可达，客户端会使用同一台主机的 SSH，并由它转发到远端回环地址上的 RDP 服务。SSH 默认使用上方的用户名和密码。SSH 和 RDP 账户不同时，可在「高级选项」中单独设置目标 SSH 账户、私钥或端口。勾选「使用指定 SSH 跳板」会直接通过指定跳板访问目标。
+
+Windows 域账号可以输入 `域\用户名`，也可以在高级选项单独填写域。`用户名@域` 会作为完整用户名发送。RDP 已经应答后出现的认证或证书错误会直接显示。服务端明确报告密码错误时，界面会提示「RDP 密码错误」。服务端只报告通用登录拒绝时，请核对远程桌面的用户名、密码和域。在「错误详情」中可以查看或复制目标地址、连接方式以及 FreeRDP 返回的错误名和十六进制代码。桌面通过 SSH 转发时仍需要有效的 RDP 账户。
+
+第一次连接会展示 SSH 主机密钥或不受系统 CA 信任的 RDP 证书指纹，核对后可保存。更换密钥或证书时，应先核对新的服务器身份。SSH 主机记录在应用配置目录的 `known_hosts`，RDP 证书由 FreeRDP 管理。隧道模式使用目标主机名和端口进行 RDP 身份校验。
+
+SSH 在 TCP 连通后开始等待握手响应。每次收到服务器的握手数据都会重新计时，连续 5 秒没有响应就显示「SSH 握手超时」并关闭本次连接。首次核对主机指纹时暂停计时，确认后重新计时。
+
+通过 SSH 访问 RDP 会话代理时，重定向后的桌面连接继续走同一条 SSH 连接，使用 FreeRDP 请求的目标地址和端口。只有跳板能解析的后端主机名由跳板解析。首次验证后端证书时，提示框显示实际后端主机和端口。文件面板使用连接表单里配置的 SSH 主机。
 
 桌面默认按视图区实际像素请求分辨率，也可以选 720p、1080p、1440p 或 4K。底栏显示远端的实际尺寸。对于未提供动态显示通道的服务端，窗口按比例缩放。旧版 xrdp 如果在调整尺寸时中断协议协商，客户端会按所请求的尺寸重连一次，随后使用本地缩放。
 
@@ -34,7 +46,8 @@ Linux 使用系统的 Vulkan 或 OpenGL 驱动。若精简系统缺少运行依�
 
 - 桌面中可双向复制 Unicode 文本、位图和普通文件。在本地文件管理器复制后，切到远端文件夹，使用远端系统的粘贴快捷键或菜单。**每个剪贴板文件最多 50 MiB**。远端文件按块接收到本地私有临时目录后进入系统剪贴板，应用运行期间可以粘贴到本地文件管理器。
 - 传输区域显示文件名、方向、已传字节、总大小和结果。发送侧的「已发送」表示该文件的全部字节范围已交付协议栈。接收侧的「已接收」表示可从本地剪贴板粘贴。
-- 桌面连接可勾选 SFTP。终端连接自动提供 SFTP。打开「文件」后，双击目录进行浏览，用「上传」「下载」传输大文件。也可在一栏复制普通文件，再在另一栏粘贴。粘贴沿用 50 MiB 上限，上传和下载按钮采用流式传输。已有同名目标文件会保留。
+- 桌面和终端会话默认展开「文件」面板，左栏显示本机目录，右栏显示目标机的 SFTP 目录。双击文件夹进入目录，单击选中文件或整个文件夹，再用「上传 →」或「← 下载」传入对侧当前目录。目录会保留子目录和空目录，符号链接和特殊文件会提示错误。只有传输成功才会显示最终名称，已有同名文件或目录会保留。切换主机时文件面板保留当前目录，正常退出程序时会等待已取消的上传清理临时文件。
+- 文件面板的上传和下载支持大文件，跨栏复制粘贴普通文件沿用 50 MiB 单文件上限。同机 SSH 隧道和 SSH 终端会复用已登录的 SSH 连接。远端未开启 SFTP 时，左栏仍可浏览，启用服务后点「刷新」可重新连接。工具栏的「文件」按钮可收起面板。
 - 只有 RDP 时，连接前选择本地共享目录，或从「文件」页选择目录并重连。远端文件管理器中的 `zterm` 驱动器可双向读写大文件。Windows 上可打开 `\\tsclient\zterm`。服务器策略须允许驱动器重定向。
 - SSH 终端支持 PTY、窗口缩放、中文、ANSI 颜色和全屏终端程序。拖选后使用 Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴，macOS 也可用 Command+C/V。Ctrl+C 会传给远端进程。
 
@@ -68,6 +81,14 @@ GitHub Actions 在 Linux、Windows 和 Apple Silicon macOS 运行器上分别执
 | `sftp_roundtrip_and_pty` | 设置 `ZTERM_TEST_SSH_HOST`、`ZTERM_TEST_SSH_PORT`、`ZTERM_TEST_SSH_USER`、`ZTERM_TEST_SSH_KEY` 和可写的 `ZTERM_TEST_REMOTE_DIR`。验证 PTY 尺寸和超过剪贴板上限的 SFTP 文件内容。 |
 | `rdp_input_to_decoded_pixel` | 设置 `ZTERM_TEST_RDP_HOST`、`ZTERM_TEST_RDP_PORT`、`ZTERM_TEST_RDP_USER`、`ZTERM_TEST_RDP_PASSWORD`。在远端测试显示器运行下方的 echo 程序。设置 `ZTERM_TEST_INPUT=1` 可检查连续按键、拖动和滚轮，设置 `ZTERM_TEST_TUNNEL=1` 可经上述 SSH 地址转发，设置 `ZTERM_TEST_RESIZE=1` 可检查尺寸调整与旧服务端的恢复行为。 |
 | `xrdp_native_clipboard` | Linux 上使用同一台测试机的两个隔离 X11 显示器，客户端使用 `DISPLAY`，远端使用 `ZTERM_TEST_REMOTE_DISPLAY`。指定 `ZTERM_TEST_MAPPED_DRIVE` 为远端挂载的 zterm 目录，安装 `xclip` 并启用 xrdp-chansrv 的 FUSE。验证两端系统剪贴板中的文字、像素、文件内容及共享目录双向读写。 |
+| `automatic_ssh_desktop_and_file_panel_share_connection` | 配置仅监听远端回环地址的 RDP，并把 `ZTERM_TEST_SSH_HOST` 设为该机 SSH 可达、RDP 不可直连的地址。验证桌面回退和 SFTP 连接复用。 |
+| `wrong_rdp_password_reports_code_without_trying_ssh` | 为隔离测试账户显式设置 `ZTERM_TEST_BAD_RDP_PASSWORD`，验证认证被拒时的提示和原始错误码。 |
+| `transfer_selected_folders_both_ways` | 使用上述 SSH 测试账户和可写目录，检查整目录上传、下载、空目录和同名保护。 |
+| `background_transfer_navigation_and_shutdown_cleanup` | 使用本机隔离的 SSH/SFTP 测试服务，并设置同一文件系统上可写的 `ZTERM_TEST_REMOTE_DIR`，验证后台上传期间的目录切换和退出清理。 |
+| `ssh_silent_banner_times_out` | 在本机临时端口接受 TCP、读完客户端标识后保持静默，检查约 5 秒后出现超时提示、服务端读到连接关闭。 |
+| `ssh_slow_host_confirmation_can_still_login` | 在全新的测试配置目录中设置 SSH 测试账户及已核对的 `ZTERM_TEST_SSH_FP`，等待 17 秒再接受指纹，验证远端命令能够执行。 |
+| `rdp_broker_redirect_via_ssh` | 使用下述单次重定向代理、SSH 跳板和后端桌面，检查两个证书的目标、指纹及后端画面。 |
+| `changed_port_over_real_ssh` | 在跳板的 `127.0.0.3:3391` 提供连接后返回 `zterm alternate port` 加换行的测试服务，验证两种隧道都能使用变更后的端口。 |
 
 ```sh
 cc tests/fixtures/echo.c -lX11 -o /tmp/zterm-echo
@@ -76,6 +97,19 @@ cargo test --locked rdp_input_to_decoded_pixel -- --ignored --nocapture
 ```
 
 要包含窗口呈现时间，可在隔离的 X11 客户端显示器上编译 `tests/fixtures/window_latency.c`（链接 `-lX11 -lXtst`），连接该测试桌面，并以黑白方块内部的本地屏幕坐标为参数运行。它发送 64 次按键并读取客户端实际窗口像素。物理键盘、显示器扫描输出及面板响应时间需通过高速录像另测。
+
+### Ubuntu 重定向测试夹具
+
+客户端与跳板放在不同网络命名空间。跳板上同时运行 OpenSSH、监听 `127.0.0.1:3390` 的测试代理，以及监听 `127.0.0.3:3390` 的后端 RDP 桌面。后端用独立证书和测试账户，在测试显示器运行 `echo.c`。代理每次只处理一个连接，使用 FreeRDP 的服务端 API 发送标准重定向。
+
+```sh
+cc tests/fixtures/redirect_broker.c -o /tmp/zterm-broker $(pkg-config --cflags --libs freerdp-server3 freerdp3 winpr3)
+/tmp/zterm-broker broker.crt broker.key test.sam
+```
+
+为每次试验使用全新的 `XDG_CONFIG_HOME`，在其 `zterm/known_hosts` 中预置测试跳板的可信公钥。设定 SSH、RDP 测试账户和 `ZTERM_TEST_RDP_PORT=3390`。将 `ZTERM_TEST_BROKER_FP`、`ZTERM_TEST_BACKEND_FP` 设为各测试证书的 SHA-256 指纹（冒号分隔的十六进制），`ZTERM_TEST_REDIRECT_BACKEND` 设为 `127.0.0.3:3390`。显式跳板模式使用 `ZTERM_TEST_RDP_HOST=127.0.0.1`。自动回退模式使用跳板主机名和 `ZTERM_TEST_AUTO_TUNNEL=1`。设置 `ZTERM_TEST_REJECT_BACKEND=1` 可检查拒绝后端证书会终止连接。
+
+代理末尾加 `--dns` 可测试仅跳板可解析的域名。此时在跳板将 `backend.zterm.test` 指向上述后端，后端证书应包含该 DNS 名，客户端把预期后端设为 `backend.zterm.test:3390`。标准重定向报文提供后端地址，更换端口的测试单独覆盖 SSH 转发调用。[微软 RDP 重定向报文说明](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/df3d59e6-30a8-4a36-bd2d-9d11bcd96c3e)
 
 ### v0.1.0 验收记录
 

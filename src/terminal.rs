@@ -78,17 +78,31 @@ impl Terminal {
             input,
         });
         let worker = term.clone();
-        rt.spawn(async move{
-            let result=tokio::select!{
-                _=session.stop.cancelled()=>Ok(()),
-                r=async{
-                    let via=if let Some(j)=jump {Some(ssh::connect(&j,None,&session).await?)}else{None};
-                    let connection=ssh::connect(&login,via.as_ref(),&session).await?;
-                    let _=tx.send(Ok(connection.clone()));
-                    worker.run(&connection,rx,&session).await
-                }=>r,
+        rt.spawn(async move {
+            let target = format!("{}:{}", login.host, login.port);
+            let connect = async {
+                let via = if let Some(jump) = jump {
+                    Some(ssh::connect(&jump, None, &session).await.map_err(|e| {
+                        anyhow::anyhow!("SSH 跳板 {}:{} · {e:#}", jump.host, jump.port)
+                    })?)
+                } else {
+                    None
+                };
+                let connection = ssh::connect(&login, via.as_ref(), &session).await?;
+                let _ = tx.send(Ok(connection.clone()));
+                worker.run(&connection, rx, &session).await
             };
-            session.send(Event::End(match result {Ok(())=>"终端连接已关闭".into(),Err(e)=>format!("SSH · {e:#}")}));
+            let result = tokio::select! {
+                _=session.stop.cancelled()=>Ok(()),
+                result=connect=>result,
+            };
+            match result {
+                Ok(()) => session.send(Event::End("终端连接已关闭".into())),
+                Err(e) => session.send(Event::Failed {
+                    message: format!("SSH 终端连接失败 · {e}"),
+                    details: format!("目标 SSH {target}\n{e:#}"),
+                }),
+            }
             session.stop.cancel();
         });
         (term, conn)
@@ -109,7 +123,7 @@ impl Terminal {
             .await?;
         channel.request_shell(true).await?;
         let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
-        s.send(Event::Status("终端已连接".into()));
+        let mut accepted = 0;
         loop {
             tokio::select! {
                 input=rx.recv()=>match input {
@@ -118,8 +132,13 @@ impl Terminal {
                     None=>break,
                 },
                 msg=channel.wait()=>match msg {
+                    Some(ChannelMsg::Success) => {
+                        accepted += 1;
+                        if accepted==2 {s.send(Event::Connected("终端已连接".into()));}
+                    }
                     Some(ChannelMsg::Data{data})|Some(ChannelMsg::ExtendedData{data,..})=>{
-                        parser.advance(&mut *self.grid.lock(),&data);s.ui.request_repaint();
+                        parser.advance(&mut *self.grid.lock(), &data);
+                        if *s.foreground.read(){s.ui.request_repaint();}
                     }
                     Some(ChannelMsg::Failure)=>bail!("服务器拒绝 PTY 或 Shell 请求"),
                     Some(ChannelMsg::Close)|None=>break,

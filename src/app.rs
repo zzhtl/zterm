@@ -1,5 +1,6 @@
+mod hosts;
 use crate::{
-    files::FilePanel,
+    files::{Access, FilePanel},
     input::{self, Router, Target},
     rdp::{self, DesktopSession, Input, surface::DesktopTexture},
     session::{Event, Progress, Session},
@@ -8,8 +9,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::Receiver;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
+use hosts::{History, Host};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -17,14 +20,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{runtime::Runtime, sync::oneshot};
+use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Hash, PartialEq)]
+#[derive(Clone, Copy, Hash, PartialEq, Serialize, Deserialize)]
 enum Mode {
     Desktop,
     Terminal,
 }
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
 enum Resolution {
     #[default]
     Auto,
@@ -147,14 +151,17 @@ impl SshForm {
             });
     }
 }
-fn row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+fn row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
     ui.label(label);
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(290.),
-    );
+    let changed = ui
+        .add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(290.),
+        )
+        .changed();
     ui.end_row();
+    changed
 }
 fn secret(ui: &mut egui::Ui, label: &str, value: &mut Zeroizing<String>) {
     ui.label(label);
@@ -181,7 +188,7 @@ struct Form {
     ssh: SshForm,
     jump: SshForm,
     tunnel: bool,
-    sftp: bool,
+    custom_ssh: bool,
     share: Option<PathBuf>,
     res: Resolution,
 }
@@ -197,13 +204,25 @@ impl Default for Form {
             ssh: Default::default(),
             jump: Default::default(),
             tunnel: false,
-            sftp: false,
+            custom_ssh: false,
             share: None,
             res: Default::default(),
         }
     }
 }
 impl Form {
+    fn desktop_ssh(&self) -> Result<ssh::Login> {
+        if self.custom_ssh {
+            return self.ssh.login(self.host.trim(), self.user.trim());
+        }
+        Ok(ssh::Login {
+            host: self.host.trim().into(),
+            port: 22,
+            user: self.user.trim().into(),
+            secret: self.password.clone(),
+            key: None,
+        })
+    }
     fn share_picker(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -234,7 +253,9 @@ impl Form {
                 .num_columns(2)
                 .spacing([20., 8.])
                 .show(ui, |ui| {
-                    row(ui, "服务器 IP", &mut self.host, "IP 地址或主机名");
+                    if row(ui, "服务器 IP", &mut self.host, "IP 地址或主机名") {
+                        self.share = None;
+                    }
                     match self.mode {
                         Mode::Desktop => {
                             row(ui, "用户名", &mut self.user, "远端账户");
@@ -271,15 +292,18 @@ impl Form {
                 }
                 Mode::Terminal => self.ssh.options(ui),
             });
-        ui.checkbox(&mut self.tunnel, "经 SSH 隧道或跳板连接");
+        if self.mode == Mode::Desktop {
+            ui.label("默认直连 RDP，桌面端口不可达时通过同机 SSH 转发。");
+        }
+        ui.checkbox(&mut self.tunnel, "使用指定 SSH 跳板");
         if self.tunnel {
             ui.push_id("jump", |ui| {
                 self.jump.show(ui, &self.host, "跳板账户", true)
             });
         }
         if self.mode == Mode::Desktop {
-            ui.checkbox(&mut self.sftp, "启用目标主机的 SFTP 文件面板");
-            if self.sftp {
+            ui.checkbox(&mut self.custom_ssh, "单独设置目标 SSH 账户、私钥或端口");
+            if self.custom_ssh {
                 ui.push_id("sftp", |ui| self.ssh.show(ui, "", &self.user, false));
             }
             ui.add_space(8.);
@@ -300,8 +324,11 @@ struct Live {
     content: Content,
     session: Session,
     events: Receiver<Event>,
-    files: Option<FilePanel>,
-    file_tab: bool,
+    files: FilePanel,
+    show_files: bool,
+    failure: Option<String>,
+    host: Host,
+    connected: bool,
     status: String,
     ended: bool,
     trust: VecDeque<(String, oneshot::Sender<bool>)>,
@@ -313,12 +340,85 @@ impl Drop for Live {
         self.session.stop.cancel();
     }
 }
-pub struct App {
+#[derive(Default)]
+struct Page {
+    id: u64,
     form: Form,
     live: Option<Live>,
+    error: String,
+}
+impl Page {
+    fn foreground(&mut self, visible: bool) {
+        if let Some(l) = &mut self.live {
+            l.session.set_foreground(visible);
+            if !visible {
+                l.files.discard_shortcuts();
+            }
+            if let Content::Desktop { link, texture, .. } = &mut l.content {
+                if visible {
+                    link.activate_clipboard();
+                } else {
+                    texture.native(None, 1.0);
+                }
+            }
+        }
+    }
+    fn poll(&mut self, history: &mut History) {
+        let Some(l) = &mut self.live else {
+            return;
+        };
+        while let Ok(event) = l.events.try_recv() {
+            match event {
+                Event::Connected(status) => {
+                    l.status = status;
+                    if !l.connected
+                        && let Err(e) = history.remember(&l.host)
+                    {
+                        self.error = format!("保存最近主机失败 · {e:#}");
+                    }
+                    l.connected = true;
+                }
+                Event::Status(status) => l.status = status,
+                Event::Error(s) => self.error = s,
+                Event::End(s) => {
+                    l.status = s;
+                    l.ended = true;
+                    l.trust.clear();
+                }
+                Event::Failed { message, details } => {
+                    l.status = message;
+                    l.failure = Some(details);
+                    l.ended = true;
+                    l.trust.clear();
+                }
+                Event::Trust {
+                    description,
+                    answer,
+                } => l.trust.push_back((description, answer)),
+                Event::Transfer(task) => {
+                    l.tasks.push(task);
+                    l.show_tasks = true;
+                }
+            }
+        }
+        l.trust.retain(|(_, reply)| !reply.is_closed());
+        l.files.poll();
+    }
+}
+enum Choice {
+    Page(usize),
+    New,
+    Recent(usize),
+}
+
+pub struct App {
+    pages: Vec<Page>,
+    active: usize,
+    next_id: u64,
+    history: History,
     router: Arc<Mutex<Router>>,
     runtime: Runtime,
-    error: String,
+    file_workers: TaskTracker,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, router: Arc<Mutex<Router>>) -> Result<Self> {
@@ -329,19 +429,29 @@ impl App {
         style.visuals.selection.bg_fill = Color32::from_rgb(42, 93, 96);
         style.visuals.hyperlink_color = Color32::from_rgb(110, 202, 189);
         cc.egui_ctx.set_style(style);
+        let (history, error) = match History::load() {
+            Ok(h) => (h, String::new()),
+            Err(e) => (History::default(), format!("读取最近主机失败 · {e:#}")),
+        };
         Ok(Self {
-            form: Default::default(),
-            live: None,
+            pages: vec![Page {
+                error,
+                ..Default::default()
+            }],
+            active: 0,
+            next_id: 1,
+            history,
+            file_workers: TaskTracker::new(),
             router,
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(3)
                 .build()?,
-            error: String::new(),
         })
     }
     fn connect(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> Result<()> {
-        let f = &self.form;
+        let page = &mut self.pages[self.active];
+        let f = &page.form;
         let host = f.host.trim();
         ensure!(!host.is_empty(), "请填写服务器 IP 或主机名");
         let (s, events) = Session::new(ctx);
@@ -358,15 +468,10 @@ impl App {
         } else {
             None
         };
-        let mut files = None;
-        let content = match f.mode {
+        let (content, files) = match f.mode {
             Mode::Desktop => {
                 ensure!(!f.user.trim().is_empty(), "请填写远端用户名");
-                let ssh = if f.sftp {
-                    Some(f.ssh.login(host, &f.user)?)
-                } else {
-                    None
-                };
+                let target_ssh = f.desktop_ssh()?;
                 let render = frame
                     .wgpu_render_state()
                     .context("需要 wgpu 渲染设备")?
@@ -383,112 +488,246 @@ impl App {
                     share: f.share.clone(),
                     size,
                 };
-                let link = rdp::start(config, jump.clone(), s.clone(), rt)?;
-                if let Some(login) = ssh {
-                    let session = s.clone();
-                    files = Some(FilePanel::start(rt, s.clone(), async move {
-                        let via = if let Some(j) = jump {
-                            Some(ssh::connect(&j, None, &session).await?)
-                        } else {
-                            None
-                        };
-                        ssh::connect(&login, via.as_ref(), &session).await
-                    }));
-                }
-                Content::Desktop {
-                    texture: Box::new(DesktopTexture::new(
-                        render,
-                        frame,
-                        link.desktop.clone(),
-                        ctx.clone(),
-                    )),
-                    link,
-                    desired: size,
-                    pending: None,
-                }
+                let (link, connected) =
+                    rdp::start(config, jump, target_ssh.clone(), s.clone(), rt)?;
+                let files = FilePanel::start(rt, &self.file_workers, s.clone(), async move {
+                    let route = connected.await.context("远程桌面未登录")?;
+                    Ok(Access::Desktop {
+                        route,
+                        login: target_ssh,
+                    })
+                });
+                (
+                    Content::Desktop {
+                        texture: Box::new(DesktopTexture::new(
+                            render,
+                            frame,
+                            link.desktop.clone(),
+                            ctx.clone(),
+                        )),
+                        link,
+                        desired: size,
+                        pending: None,
+                    },
+                    files,
+                )
             }
             Mode::Terminal => {
                 let login = f.ssh.login(host, "")?;
                 let (terminal, connected) = Terminal::start(login, jump, s.clone(), rt);
-                files = Some(FilePanel::start(rt, s.clone(), async move {
+                let files = FilePanel::start(rt, &self.file_workers, s.clone(), async move {
                     connected
                         .await
                         .context("SSH 会话已关闭")?
                         .map_err(anyhow::Error::msg)
-                }));
-                Content::Terminal(terminal)
+                        .map(Access::Terminal)
+                });
+                (Content::Terminal(terminal), files)
             }
         };
         self.router.lock().session = Some(s.clone());
-        self.live = Some(Live {
+        page.live = Some(Live {
+            host: Host::from_form(f),
+            connected: false,
             content,
             session: s,
             events,
             files,
-            file_tab: false,
+            show_files: true,
+            failure: None,
             status: "正在连接…".into(),
             ended: false,
             trust: Default::default(),
             tasks: vec![],
             show_tasks: false,
         });
-        self.error.clear();
+        page.error.clear();
         Ok(())
     }
-    fn close(&mut self) {
+    fn activate(&mut self, index: usize) {
+        if self.active == index {
+            return;
+        }
         let mut router = self.router.lock();
         router.clear();
-        router.session = None;
-        drop(router);
-        self.live = None;
+        self.pages[self.active].foreground(false);
+        self.active = index;
+        let next = &mut self.pages[index];
+        next.foreground(true);
+        router.session = next.live.as_ref().map(|l| l.session.clone());
+    }
+
+    fn draft(&mut self) -> usize {
+        if let Some(index) = self.pages.iter().position(|p| p.live.is_none()) {
+            return index;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pages.push(Page {
+            id,
+            ..Default::default()
+        });
+        self.pages.len() - 1
+    }
+    fn choose(&mut self, choice: Choice) {
+        match choice {
+            Choice::Page(i) => self.activate(i),
+            Choice::New => {
+                let i = self.draft();
+                self.activate(i);
+            }
+            Choice::Recent(i) => {
+                let host = self.history.entries[i].clone();
+                if let Some(i) = self.pages.iter().position(|p| {
+                    p.live
+                        .as_ref()
+                        .is_some_and(|l| !l.ended && l.host.same_endpoint(&host))
+                }) {
+                    self.activate(i);
+                    return;
+                }
+                let i = self.draft();
+                self.activate(i);
+                self.pages[i].id = self.next_id;
+                self.next_id += 1;
+                self.pages[i].form = host.form();
+                self.pages[i].error.clear();
+            }
+        }
+    }
+    fn disconnect(&mut self) {
+        let i = self.active;
+        let profile = self.pages[i].live.as_ref().map(|l| l.host.clone());
+        let next = self.draft();
+        self.activate(next);
+        self.pages.remove(i);
+        if i < self.active {
+            self.active -= 1;
+        }
+        let draft = &mut self.pages[self.active];
+        if draft.form.host.is_empty()
+            && let Some(profile) = profile
+        {
+            draft.form = profile.form();
+        }
+    }
+
+    fn selector(&self, ui: &mut egui::Ui) -> Option<Choice> {
+        let mut choice = None;
+        let current = &self.pages[self.active];
+        let label = current
+            .live
+            .as_ref()
+            .map(|l| l.host.label())
+            .unwrap_or_else(|| {
+                if current.form.host.is_empty() {
+                    "选择主机".into()
+                } else {
+                    current.form.host.clone()
+                }
+            });
+        egui::ComboBox::from_id_salt("host-switcher")
+            .selected_text(label)
+            .width(245.)
+            .height(360.)
+            .show_ui(ui, |ui| {
+                for (i, page) in self.pages.iter().enumerate() {
+                    if let Some(l) = &page.live {
+                        let status = if l.ended {
+                            "已断开"
+                        } else if !l.trust.is_empty() {
+                            "等待验证"
+                        } else if l.connected {
+                            "在线"
+                        } else {
+                            "连接中"
+                        };
+                        let label = l.host.label();
+                        let duplicate = self.pages.iter().enumerate().any(|(other, page)| {
+                            other != i
+                                && page
+                                    .live
+                                    .as_ref()
+                                    .is_some_and(|l2| l.host.same_endpoint(&l2.host))
+                        });
+                        let suffix = if duplicate {
+                            format!(" #{}", page.id)
+                        } else {
+                            String::new()
+                        };
+                        if ui
+                            .selectable_label(
+                                i == self.active,
+                                format!("{label} · {status}{suffix}"),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(Choice::Page(i));
+                        }
+                    }
+                }
+                let mut first = true;
+                for (i, host) in self.history.entries.iter().enumerate() {
+                    if self.pages.iter().any(|p| {
+                        p.live
+                            .as_ref()
+                            .is_some_and(|l| !l.ended && l.host.same_endpoint(host))
+                    }) {
+                        continue;
+                    }
+                    if first {
+                        ui.separator();
+                        ui.weak("最近连接");
+                        first = false;
+                    }
+                    if ui.selectable_label(false, host.label()).clicked() {
+                        choice = Some(Choice::Recent(i));
+                    }
+                }
+                ui.separator();
+                let draft_label = if self
+                    .pages
+                    .iter()
+                    .any(|p| p.live.is_none() && !p.form.host.is_empty())
+                {
+                    "继续填写连接"
+                } else {
+                    "新建连接"
+                };
+                if ui.button(draft_label).clicked() {
+                    choice = Some(Choice::New);
+                }
+            });
+        choice
     }
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let Some(l) = &mut self.live {
-            while let Ok(e) = l.events.try_recv() {
-                match e {
-                    Event::Status(s) => l.status = s,
-                    Event::Error(s) => self.error = s,
-                    Event::End(s) => {
-                        l.status = s;
-                        l.ended = true;
-                        l.trust.clear();
-                        self.router.lock().clear();
-                    }
-                    Event::Trust {
-                        description,
-                        answer,
-                    } => l.trust.push_back((description, answer)),
-                    Event::Transfer(t) => {
-                        l.tasks.push(t);
-                        l.show_tasks = true;
-                    }
-                }
-            }
+        for page in &mut self.pages {
+            page.poll(&mut self.history);
         }
+        if self.pages[self.active]
+            .live
+            .as_ref()
+            .is_some_and(|l| l.ended)
+        {
+            self.router.lock().clear();
+        }
+        let mut choice = None;
         let mut close = false;
         let mut connect = false;
         let mut reconnect = false;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("zterm");
-                if let Some(l) = &mut self.live {
+                ui.separator();
+                choice = self.selector(ui);
+                let page = &mut self.pages[self.active];
+                if let Some(l) = &mut page.live {
                     ui.separator();
-                    ui.label(RichText::new(&self.form.host).strong());
-                    ui.separator();
-                    ui.selectable_value(
-                        &mut l.file_tab,
-                        false,
-                        if self.form.mode == Mode::Desktop {
-                            "桌面"
-                        } else {
-                            "终端"
-                        },
-                    );
-                    ui.selectable_value(&mut l.file_tab, true, "文件");
-                    if matches!(l.content, Content::Desktop { .. }) && !l.file_tab {
-                        self.form.res.combo(ui);
+                    ui.toggle_value(&mut l.show_files, "文件");
+                    if matches!(l.content, Content::Desktop { .. }) {
+                        page.form.res.combo(ui);
                     }
                     if !l.tasks.is_empty() {
                         ui.toggle_value(&mut l.show_tasks, format!("传输 ({})", l.tasks.len()));
@@ -499,9 +738,14 @@ impl eframe::App for App {
                 }
             });
         });
+        if let Some(choice) = choice {
+            self.choose(choice);
+            ctx.request_repaint();
+        }
+        let page = &mut self.pages[self.active];
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if let Some(l) = &self.live {
+                if let Some(l) = &page.live {
                     ui.label(&l.status);
                     if let Content::Desktop { link, .. } = &l.content {
                         let [w, h] = link.frame.lock().size;
@@ -510,15 +754,27 @@ impl eframe::App for App {
                         }
                     }
                 }
-                if !self.error.is_empty() {
-                    ui.colored_label(Color32::from_rgb(245, 170, 133), &self.error);
+                if !page.error.is_empty() {
+                    ui.colored_label(Color32::from_rgb(245, 170, 133), &page.error);
                     if ui.small_button("关闭提示").clicked() {
-                        self.error.clear();
+                        page.error.clear();
                     }
                 }
             });
         });
-        if let Some(l) = &mut self.live
+        if let Some(details) = page.live.as_ref().and_then(|l| l.failure.as_ref()) {
+            egui::TopBottomPanel::bottom("failure").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.collapsing("错误详情", |ui| {
+                        ui.label(details);
+                    });
+                    if ui.button("复制错误详情").clicked() {
+                        ctx.copy_text(details.clone());
+                    }
+                });
+            });
+        }
+        if let Some(l) = &mut page.live
             && l.show_tasks
         {
             egui::TopBottomPanel::bottom("transfers")
@@ -565,8 +821,51 @@ impl eframe::App for App {
                     });
                 });
         }
+        if let Some(l) = &mut page.live {
+            if l.show_files {
+                let max = (ctx.content_rect().height() * 0.48).max(100.);
+                let panel = egui::TopBottomPanel::bottom("files")
+                    .resizable(true)
+                    .height_range(90.0..=max)
+                    .default_height(max.min(235.))
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("文件传输 · {}", page.form.host));
+                            if page.form.mode == Mode::Desktop {
+                                let label = page
+                                    .form
+                                    .share
+                                    .as_ref()
+                                    .map(|p| format!("共享目录 · {}", p.display()))
+                                    .unwrap_or("RDP 共享目录…".into());
+                                if ui
+                                    .small_button(label)
+                                    .on_hover_text("选择本地目录并重新连接桌面")
+                                    .clicked()
+                                    && let Some(p) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    page.form.share = Some(p);
+                                    reconnect = true;
+                                }
+                            }
+                        });
+                        ui.push_id(page.id, |ui| l.files.show(ui, !l.ended));
+                        ui.allocate_space(egui::vec2(0., ui.available_height()));
+                    });
+                if l.trust.is_empty() && !l.ended {
+                    self.router.lock().file_view(
+                        Some((l.files.keyboard.clone(), panel.response.rect)),
+                        ctx.pixels_per_point(),
+                    );
+                } else {
+                    self.router.lock().file_view(None, 1.);
+                }
+            } else {
+                self.router.lock().file_view(None, 1.);
+            }
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
-            let Some(l) = &mut self.live else {
+            let Some(l) = &mut page.live else {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(22.);
                     ui.horizontal(|ui| {
@@ -574,57 +873,24 @@ impl eframe::App for App {
                         ui.vertical(|ui| {
                             ui.heading("新建连接");
                             ui.add_space(12.);
-                            connect = self.form.show(ui);
+                            connect = ui.push_id(page.id, |ui| page.form.show(ui)).inner;
                         });
                     });
                 });
                 return;
             };
-            if !l.trust.is_empty() {
+            if !l.trust.is_empty() || egui::Popup::is_any_open(ctx) {
                 self.router.lock().clear();
             }
-            if (l.file_tab || !l.trust.is_empty() || l.ended)
+            if (!l.trust.is_empty() || l.ended)
                 && let Content::Desktop { texture, .. } = &l.content
             {
                 texture.native(None, ctx.pixels_per_point());
             }
-            if l.file_tab {
-                if l.files.is_none() || !l.trust.is_empty() {
-                    self.router.lock().clear();
-                }
-                if self.form.mode == Mode::Desktop {
-                    ui.strong("RDP 共享目录");
-                    if let Some(p) = &self.form.share {
-                        ui.label(format!(
-                            "{}  →  远端文件管理器中的 zterm 驱动器",
-                            p.display()
-                        ));
-                    }
-                    if ui.button("选择目录并重新连接桌面…").clicked()
-                        && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.form.share = Some(p);
-                        reconnect = true;
-                    }
-                }
-                if let Some(panel) = &mut l.files {
-                    ui.separator();
-                    ui.strong(format!("SFTP · {}", self.form.host));
-                    if l.trust.is_empty() && !l.ended {
-                        self.router.lock().view(
-                            Target::Files(panel.keyboard.clone()),
-                            ui.available_rect_before_wrap(),
-                            ctx.pixels_per_point(),
-                        );
-                    }
-                    panel.show(ui);
-                }
-                return;
-            }
-            let allow_input = !l.ended && l.trust.is_empty();
+            let allow_input = !l.ended && l.trust.is_empty() && !egui::Popup::is_any_open(ctx);
             match &mut l.content {
                 Content::Terminal(t) => {
-                    let rect = t.show(ui);
+                    let rect = ui.push_id(page.id, |ui| t.show(ui)).inner;
                     if allow_input {
                         self.router.lock().view(
                             Target::Terminal(t.clone()),
@@ -641,7 +907,7 @@ impl eframe::App for App {
                     pending,
                 } => {
                     let available = ui.available_rect_before_wrap();
-                    let size = self
+                    let size = page
                         .form
                         .res
                         .pixels(available.size() * ctx.pixels_per_point());
@@ -668,7 +934,7 @@ impl eframe::App for App {
                         let scale =
                             (available.width() / remote.x).min(available.height() / remote.y);
                         let rect = egui::Rect::from_center_size(available.center(), remote * scale);
-                        let visible = allow_input && !egui::Popup::is_any_open(ctx);
+                        let visible = allow_input;
                         if !texture.native(visible.then_some(rect), ctx.pixels_per_point())
                             && let Some(id) = texture.update(&mut link.frame.lock())
                         {
@@ -702,41 +968,63 @@ impl eframe::App for App {
                 }
             }
         });
-        if let Some(l) = &mut self.live
+        if let Some(l) = &mut page.live
             && let Some((msg, _)) = l.trust.front()
         {
             let mut reply = None;
-            egui::Modal::new(egui::Id::new("trust")).show(ctx, |ui| {
-                ui.heading("验证服务器身份");
-                ui.label(msg);
-                ui.horizontal(|ui| {
-                    if ui.button("拒绝").clicked() {
-                        reply = Some(false);
-                    }
-                    if ui.button("信任并保存").clicked() {
-                        reply = Some(true);
-                    }
+            egui::Window::new("验证服务器身份")
+                .id(egui::Id::new(("trust", page.id)))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(msg);
+                    ui.horizontal(|ui| {
+                        if ui.button("拒绝").clicked() {
+                            reply = Some(false);
+                        }
+                        if ui.button("信任并保存").clicked() {
+                            reply = Some(true);
+                        }
+                    });
                 });
-            });
             if let Some(yes) = reply
                 && let Some((_, answer)) = l.trust.pop_front()
             {
                 let _ = answer.send(yes);
             }
         }
-        if close || reconnect {
-            self.close();
-        }
-        if (connect || reconnect)
-            && let Err(e) = self.connect(ctx, frame)
-        {
-            self.error = format!("{e:#}");
+        if close {
+            self.disconnect();
+        } else {
+            if reconnect {
+                {
+                    let mut router = self.router.lock();
+                    router.clear();
+                    router.session = None;
+                }
+                page.foreground(false);
+                page.live = None;
+            }
+            if (connect || reconnect)
+                && let Err(e) = self.connect(ctx, frame)
+            {
+                self.pages[self.active].error = format!("{e:#}");
+            }
         }
     }
 }
 impl Drop for App {
     fn drop(&mut self) {
-        self.close();
+        self.router.lock().clear();
+        for page in &self.pages {
+            if let Some(l) = &page.live {
+                l.session.stop.cancel();
+            }
+        }
+        self.pages.clear();
+        self.file_workers.close();
+        self.runtime.block_on(self.file_workers.wait());
         crate::rdp::clipboard::release_staged();
     }
 }
@@ -770,6 +1058,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_files_and_automatic_tunnel_use_target_credentials() {
+        let mut form = Form {
+            host: " desk.example ".into(),
+            user: " desktop ".into(),
+            password: String::from("desktop-fixture").into(),
+            ..Form::default()
+        };
+        let default = form.desktop_ssh().unwrap();
+        assert_eq!(
+            (default.host.as_str(), default.port, default.user.as_str()),
+            ("desk.example", 22, "desktop")
+        );
+        assert!(default.secret.as_str() == "desktop-fixture" && default.key.is_none());
+        form.custom_ssh = true;
+        form.ssh.user = "files".into();
+        form.ssh.port = "2222".into();
+        form.ssh.key = "test-key".into();
+        let separate = form.desktop_ssh().unwrap();
+        assert_eq!(
+            (
+                separate.host.as_str(),
+                separate.port,
+                separate.user.as_str()
+            ),
+            ("desk.example", 2222, "files")
+        );
+        assert!(separate.secret.is_empty() && separate.key.is_some());
+    }
+
+    #[test]
     fn new_connections_show_only_basic_fields_in_both_modes() {
         let ctx = egui::Context::default();
         let mut form = Form::default();
@@ -795,8 +1113,8 @@ mod tests {
                 "域",
                 "分辨率",
                 "SSH 私钥",
-                "经 SSH 隧道或跳板连接",
-                "启用目标主机的 SFTP 文件面板",
+                "使用指定 SSH 跳板",
+                "单独设置目标 SSH 账户、私钥或端口",
                 "选择本地共享目录…",
             ] {
                 assert!(!labels.contains(&option), "{option} should start collapsed");

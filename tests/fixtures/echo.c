@@ -29,8 +29,11 @@ int main(void) {
         XFillRectangle(d,w,gc,0,0,8,8);
         int value[] = { keys, drag, wheel };
         for (int i = 0; i < 3; ++i) {
-            XSetForeground(d,gc,(unsigned long)value[i] * 0x010101);
-            XFillRectangle(d,w,gc,80+i*20,0,12,12);
+            /* Binary cells survive lossy codecs without rounding adjacent counter values together. */
+            for (int bit = 0; bit < 8; ++bit) {
+                XSetForeground(d,gc,(value[i] & (1 << bit)) ? WhitePixel(d,s) : BlackPixel(d,s));
+                XFillRectangle(d,w,gc,80+(i*8+bit)*12,0,12,12);
+            }
         }
         XFlush(d);
     }

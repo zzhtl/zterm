@@ -10,8 +10,13 @@ use tokio_util::sync::CancellationToken;
 
 pub enum Event {
     Status(String),
+    Connected(String),
     Error(String),
     End(String),
+    Failed {
+        message: String,
+        details: String,
+    },
     Trust {
         description: String,
         answer: oneshot::Sender<bool>,
@@ -24,6 +29,7 @@ pub struct Session {
     tx: Sender<Event>,
     pub ui: egui::Context,
     pub stop: CancellationToken,
+    pub foreground: Arc<parking_lot::RwLock<bool>>,
 }
 
 impl Session {
@@ -34,9 +40,13 @@ impl Session {
                 tx,
                 ui: ui.clone(),
                 stop: CancellationToken::new(),
+                foreground: Arc::new(parking_lot::RwLock::new(true)),
             },
             rx,
         )
+    }
+    pub fn set_foreground(&self, visible: bool) {
+        *self.foreground.write() = visible;
     }
     pub fn send(&self, event: Event) {
         if self.tx.send(event).is_ok() {
@@ -90,6 +100,9 @@ impl Progress {
             *state = message.into();
         }
         self.ui.request_repaint();
+    }
+    pub fn is_finished(&self) -> bool {
+        !self.state.lock().is_empty()
     }
     pub fn snapshot(&self) -> (u64, String) {
         (

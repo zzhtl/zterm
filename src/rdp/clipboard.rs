@@ -40,12 +40,16 @@ pub(super) struct Packet {
 pub(super) enum ClipEvent {
     Wire(Packet),
     Refresh(bool),
+    Activate,
     Reset(crossbeam_channel::Sender<()>),
 }
 
 // Keep ownership of the native clipboard and staged paths after disconnect.
 static SYSTEM: LazyLock<Mutex<Option<Clipboard>>> = LazyLock::new(Default::default);
-static STAGED: Mutex<Option<TempDir>> = Mutex::new(None);
+// A passive refresh in a different desktop must not advertise another host's clipboard.
+type ClipboardOrigin = (Weak<parking_lot::RwLock<bool>>, u64);
+static LAST_REMOTE: Mutex<Option<ClipboardOrigin>> = Mutex::new(None);
+static STAGED: Mutex<Option<std::sync::Arc<TempDir>>> = Mutex::new(None);
 fn system<T>(f: impl FnOnce(&mut Clipboard) -> Result<T>) -> Result<T> {
     let mut slot = SYSTEM.lock();
     if slot.is_none() {
@@ -272,6 +276,8 @@ struct ClipState {
     local: Option<(Local, u64)>,
     pending: Option<(u32, u32)>,
     next_offer: Option<(u32, u32)>,
+    deferred: Option<(Local, Option<TempDir>)>,
+    last_staged: Option<std::sync::Arc<TempDir>>,
     stale: bool,
     incoming: Option<Download>,
     sequence: u32,
@@ -297,11 +303,24 @@ impl ClipState {
             }
         }
     }
-    fn refresh(&mut self, d: &Desktop, force: bool) -> Result<()> {
+    fn refresh(&mut self, d: &Desktop, s: &Session, force: bool, explicit: bool) -> Result<()> {
         if !self.ready {
             return Ok(());
         }
+        if !*s.foreground.read() {
+            if force {
+                d.push(Command::Clip(Packet::default()));
+            }
+            return Ok(());
+        }
         let result = local_clip();
+        let visible = s.foreground.read();
+        if !*visible {
+            if force {
+                d.push(Command::Clip(Packet::default()));
+            }
+            return Ok(());
+        }
         let (local, hash) = match result {
             Ok(pair) => pair,
             Err(e) => {
@@ -310,7 +329,35 @@ impl ClipState {
                 return Err(e);
             }
         };
+        if !explicit
+            && LAST_REMOTE.lock().as_ref().is_some_and(|(owner, last)| {
+                *last == hash && !owner.ptr_eq(&std::sync::Arc::downgrade(&s.foreground))
+            })
+        {
+            if force {
+                d.push(Command::Clip(Packet::default()));
+            }
+            return Ok(());
+        }
         if !force && self.local.as_ref().is_some_and(|(_, h)| *h == hash) {
+            if let Some((Local::Files(files), _)) = &self.local {
+                let mut reoffer = false;
+                for file in files {
+                    if let Some(task) = &file.task
+                        && task.cancel.is_cancelled()
+                        && (explicit || !task.is_finished())
+                    {
+                        task.finish("已取消");
+                        reoffer = true;
+                    }
+                }
+                if reoffer {
+                    d.push(Command::Clip(Packet {
+                        id: 3,
+                        ..Default::default()
+                    }));
+                }
+            }
             return Ok(());
         }
         self.interrupt_files("剪贴板已更换");
@@ -341,14 +388,16 @@ impl ClipState {
         match p.op {
             0 => {
                 self.ready = true;
-                self.refresh(d, true)?;
+                self.refresh(d, s, true, false)?;
             }
             1 => {
                 self.interrupt_files("远端剪贴板已更换");
-                if self.pending.is_some() {
-                    self.stale = true;
+                self.deferred = None;
+                if self.pending.is_some() || !*s.foreground.read() {
+                    self.stale = self.pending.is_some();
                     self.next_offer = Some((p.flags, p.id));
                 } else {
+                    self.next_offer = None;
                     self.request(d, (p.flags, p.id));
                 }
             }
@@ -369,7 +418,9 @@ impl ClipState {
                     ensure!(p.flags & OK != 0, "远端拒绝剪贴板数据请求");
                     self.receive(kind, p.data, d, s)?;
                 }
-                if let Some(next) = self.next_offer.take() {
+                if *s.foreground.read()
+                    && let Some(next) = self.next_offer.take()
+                {
                     self.request(d, next);
                 }
             }
@@ -426,7 +477,16 @@ impl ClipState {
                 bmp.resize(bmp.len() + 14, 0);
                 Ok(bmp.split_off(14))
             }
-            (FILE_FORMAT, Some(Local::Files(files))) => Ok(descriptors(files)),
+            (FILE_FORMAT, Some(Local::Files(files))) => {
+                for file in files {
+                    if let Some(task) = &file.task
+                        && task.cancel.is_cancelled()
+                    {
+                        task.finish("已取消");
+                    }
+                }
+                Ok(descriptors(files))
+            }
             _ => bail!("剪贴板格式已变更"),
         }
     }
@@ -436,10 +496,30 @@ impl ClipState {
         };
         let f = files.get_mut(p.index as usize).context("无效的文件序号")?;
         ensure!(f.file.metadata()?.len() == f.size, "源文件大小已变更");
+        ensure!(
+            p.flags == 1 || (p.flags == 2 && p.offset <= f.size),
+            "无效的文件请求范围"
+        );
+        let starts_file = p.flags == 1 || p.offset == 0;
+        if let Some(previous) = &f.task {
+            if previous.cancel.is_cancelled() {
+                if !previous.is_finished() {
+                    previous.finish("已取消");
+                    ensure!(
+                        p.flags == 1 || (starts_file && !f.ranges.0.is_empty()),
+                        "文件发送已取消"
+                    );
+                }
+                ensure!(starts_file, "文件发送已取消");
+            }
+            if starts_file && previous.is_finished() {
+                f.task = None;
+                f.ranges = Ranges::default();
+            }
+        }
         let task = f
             .task
             .get_or_insert_with(|| Progress::new(s, format!("发送 · {}", f.name), f.size));
-        ensure!(!task.cancel.is_cancelled(), "文件发送已取消");
         if p.flags == 1 {
             return Ok(Packet {
                 op: 4,
@@ -450,7 +530,6 @@ impl ClipState {
                 ..Default::default()
             });
         }
-        ensure!(p.flags == 2 && p.offset <= f.size, "无效的文件请求范围");
         let n = (f.size - p.offset).min(u64::from(p.count)) as usize;
         f.file.seek(SeekFrom::Start(p.offset))?;
         let mut bytes = vec![0; n];
@@ -477,7 +556,6 @@ impl ClipState {
                     .take_while(|u| *u != 0)
                     .collect();
                 let text = String::from_utf16_lossy(&units);
-                system(|cb| Ok(cb.set_text(&text)?))?;
                 Local::Text(text)
             }
             2 => {
@@ -493,13 +571,6 @@ impl ClipState {
                     height: h as usize,
                     bytes: img.into_raw().into(),
                 };
-                system(|cb| {
-                    Ok(cb.set_image(ImageData {
-                        width: image.width,
-                        height: image.height,
-                        bytes: (&*image.bytes).into(),
-                    })?)
-                })?;
                 Local::Image(image)
             }
             3 => {
@@ -522,9 +593,55 @@ impl ClipState {
             }
             _ => return Ok(()),
         };
-        // Remember what we published so refocusing does not echo it to the server.
+        self.publish(s, published, None)?;
+        Ok(())
+    }
+    fn publish(&mut self, s: &Session, value: Local, dir: Option<TempDir>) -> Result<bool> {
+        let visible = s.foreground.read();
+        if !*visible {
+            // A transfer already in progress may finish in the background. Keep
+            // its data with this desktop until it owns the clipboard again.
+            self.deferred = Some((value, dir));
+            return Ok(false);
+        }
+        let (value, hash) = snapshot(value)?;
+        system(|cb| {
+            match &value {
+                Local::Text(text) => cb.set_text(text)?,
+                Local::Image(image) => cb.set_image(ImageData {
+                    width: image.width,
+                    height: image.height,
+                    bytes: (&*image.bytes).into(),
+                })?,
+                Local::Files(files) => cb
+                    .set()
+                    .file_list(&files.iter().map(|f| &f.path).collect::<Vec<_>>())?,
+                Local::Empty => return Ok(()),
+            }
+            *LAST_REMOTE.lock() = Some((std::sync::Arc::downgrade(&s.foreground), hash));
+            Ok(())
+        })?;
+        if let Some(dir) = dir {
+            let dir = std::sync::Arc::new(dir);
+            self.last_staged = Some(dir.clone());
+            *STAGED.lock() = Some(dir);
+        }
         self.clear_source();
-        self.local = Some(snapshot(published)?);
+        self.local = Some((value, hash));
+        Ok(true)
+    }
+    fn activate(&mut self, d: &Desktop, s: &Session) -> Result<()> {
+        if !*s.foreground.read() {
+            return Ok(());
+        }
+        if let Some((value, dir)) = self.deferred.take() {
+            self.publish(s, value, dir)?;
+        }
+        if self.pending.is_none()
+            && let Some(next) = self.next_offer.take()
+        {
+            self.request(d, next);
+        }
         Ok(())
     }
     fn next_chunk(&mut self, d: &Desktop, s: &Session) -> Result<()> {
@@ -532,14 +649,16 @@ impl ClipState {
         loop {
             let Some(f) = dl.files.front() else {
                 let finished = self.incoming.take().context("接收任务已关闭")?;
-                let published = snapshot(Local::Files(open_local(finished.paths.clone())?))?;
-                system(|cb| Ok(cb.set().file_list(&finished.paths)?))?;
-                *STAGED.lock() = Some(finished.dir);
+                let result = open_local(finished.paths)
+                    .and_then(|files| self.publish(s, Local::Files(files), Some(finished.dir)));
                 for task in finished.staged {
-                    task.finish("已接收 · 可粘贴");
+                    task.finish(match &result {
+                        Ok(true) => "已接收 · 可粘贴".into(),
+                        Ok(false) => "已接收 · 切回主机后可粘贴".into(),
+                        Err(e) => format!("失败 · {e}"),
+                    });
                 }
-                self.clear_source();
-                self.local = Some(published);
+                result?;
                 return Ok(());
             };
             self.sequence = self.sequence.wrapping_add(1);
@@ -634,8 +753,9 @@ pub(super) fn run(rx: Receiver<ClipEvent>, desktop: Weak<Desktop>, s: Session) {
                 Ok(())
             }
             ClipEvent::Wire(p) => state.wire(&d, &s, p),
+            ClipEvent::Activate => state.activate(&d, &s),
             ClipEvent::Refresh(barrier) => {
-                let result = state.refresh(&d, false);
+                let result = state.refresh(&d, &s, false, barrier);
                 if barrier {
                     d.push(Command::Synced);
                 }
@@ -652,10 +772,18 @@ pub(super) fn run(rx: Receiver<ClipEvent>, desktop: Weak<Desktop>, s: Session) {
 }
 
 pub(crate) fn set_paths(paths: &[PathBuf]) -> Result<()> {
-    system(|cb| Ok(cb.set().file_list(paths)?))
+    system(|cb| {
+        cb.set().file_list(paths)?;
+        LAST_REMOTE.lock().take();
+        Ok(())
+    })
 }
 pub(crate) fn set_text(text: String) -> Result<()> {
-    system(|cb| Ok(cb.set_text(text)?))
+    system(|cb| {
+        cb.set_text(text)?;
+        LAST_REMOTE.lock().take();
+        Ok(())
+    })
 }
 
 pub(crate) fn release_staged() {
@@ -665,6 +793,64 @@ pub(crate) fn release_staged() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_paste_restarts_a_cancelled_file_from_zero() {
+        let (session, _events) = Session::new(&Default::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let local = snapshot(Local::Files(open_local(vec![path]).unwrap())).unwrap();
+        let mut state = ClipState {
+            local: Some(local),
+            ..Default::default()
+        };
+        let range = |id, offset| Packet {
+            op: 4,
+            id,
+            index: 0,
+            flags: 2,
+            count: 4,
+            offset,
+            ..Default::default()
+        };
+        let (old, _) = state
+            .serve_range(&range(1, 0), &session)
+            .unwrap()
+            .delivered
+            .unwrap();
+        old.cancel.cancel();
+        assert!(state.serve_range(&range(2, 4), &session).is_err());
+        let new = state.serve_range(&range(3, 0), &session).unwrap();
+        assert_eq!(&new.data, b"abcd");
+        let (task, n) = new.delivered.unwrap();
+        assert!(!task.cancel.is_cancelled());
+        assert_eq!(n, 4);
+        assert_eq!(old.snapshot().1, "已取消");
+        task.cancel.cancel();
+        // A new paste may start at zero before the previous reader asks for another range.
+        assert!(state.serve_range(&range(4, 0), &session).is_ok());
+    }
+
+    #[test]
+    fn background_clipboard_keeps_completed_files_private_until_activation() {
+        let (session, _events) = Session::new(&Default::default());
+        session.set_foreground(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfer.txt");
+        std::fs::write(&path, b"complete").unwrap();
+        let mut state = ClipState::default();
+        assert!(
+            !state
+                .publish(
+                    &session,
+                    Local::Files(open_local(vec![path.clone()]).unwrap()),
+                    Some(dir)
+                )
+                .unwrap()
+        );
+        assert!(state.local.is_none() && state.deferred.is_some() && path.exists());
+    }
+
     #[test]
     fn duplicates_do_not_advance_progress() {
         let mut r = Ranges::default();

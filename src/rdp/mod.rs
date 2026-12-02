@@ -1,4 +1,6 @@
 pub(crate) mod clipboard;
+mod connection;
+pub use connection::Route;
 pub mod surface;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -17,7 +19,7 @@ use std::{
     sync::Arc,
 };
 use surface::{Area, Surface};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::oneshot};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -31,6 +33,28 @@ pub struct Config {
     pub size: [u16; 2],
 }
 
+impl Config {
+    fn normalize_login(&mut self) -> Result<()> {
+        if let Some((domain, user)) = self.user.split_once('\\') {
+            ensure!(
+                !user.is_empty() && !user.contains('\\'),
+                "请使用 域\\用户名 或 用户名@域 格式"
+            );
+            ensure!(
+                domain.is_empty()
+                    || self.domain.is_empty()
+                    || domain.eq_ignore_ascii_case(&self.domain),
+                "用户名包含的域与高级选项中的域不一致"
+            );
+            if self.domain.is_empty() {
+                self.domain = domain.to_owned();
+            }
+            self.user = user.to_owned();
+        }
+        Ok(())
+    }
+}
+
 #[repr(C)]
 struct Options {
     host: *const c_char,
@@ -42,6 +66,7 @@ struct Options {
     width: u16,
     height: u16,
     tunnel: c_int,
+    prepared: c_int,
 }
 
 unsafe extern "C" {
@@ -54,7 +79,11 @@ unsafe extern "C" {
     fn z_connect(ctx: *mut c_void) -> c_int;
     fn z_abort(ctx: *mut c_void);
     fn z_disconnect(ctx: *mut c_void);
-    fn z_error(ctx: *mut c_void) -> *const c_char;
+    fn z_error_code(ctx: *mut c_void) -> u32;
+    fn z_server_error(ctx: *mut c_void) -> u32;
+    fn freerdp_get_last_error_name(code: u32) -> *const c_char;
+    fn freerdp_get_last_error_string(code: u32) -> *const c_char;
+    fn freerdp_get_error_info_name(code: u32) -> *const c_char;
     fn z_reactivating(ctx: *mut c_void) -> c_int;
     fn z_dispatch(ctx: *mut c_void, wake: *mut c_void) -> c_int;
     fn z_key(ctx: *mut c_void, code: u16, down: c_int, repeat: c_int) -> c_int;
@@ -122,9 +151,18 @@ impl Desktop {
     pub fn input(&self, input: Input) {
         self.push(Command::Input(input));
     }
+    pub fn activate_clipboard(&self) {
+        let _ = self.clip.send(ClipEvent::Activate);
+    }
     pub fn refresh_clipboard(&self) {
         let _ = self.clip.send(ClipEvent::Refresh(false));
     }
+}
+
+#[derive(Default)]
+struct ForwardStatus {
+    redirected: Option<(String, u16)>,
+    error: Option<String>,
 }
 
 struct Bridge {
@@ -132,7 +170,9 @@ struct Bridge {
     session: Session,
     target: (String, u16),
     runtime: Handle,
-    jump: Option<ssh::Connection>,
+    route: Route,
+    prepared: Mutex<Option<std::net::TcpStream>>,
+    forward: Mutex<ForwardStatus>,
 }
 
 pub struct DesktopSession {
@@ -158,11 +198,13 @@ impl Drop for DesktopSession {
 }
 
 pub fn start(
-    config: Config,
+    mut config: Config,
     via: Option<ssh::Login>,
+    target_ssh: ssh::Login,
     session: Session,
     runtime: &Handle,
-) -> Result<DesktopSession> {
+) -> Result<(DesktopSession, oneshot::Receiver<Route>)> {
+    config.normalize_login()?;
     // SAFETY: returns an owned WinPR event or NULL.
     let wake = Wake(NonNull::new(unsafe { z_wake_new() }).context("创建输入事件失败")?);
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -183,28 +225,28 @@ pub fn start(
     let worker = desktop.clone();
     let rt = runtime.clone();
     let stop = session.stop.clone();
+    let (route_tx, route_rx) = oneshot::channel();
     let io = std::thread::Builder::new()
         .name("rdp-io".into())
         .spawn(move || {
             let result = (|| -> Result<()> {
-                let jump = if let Some(login) = via {
-                    Some(rt.block_on(async {
-                        tokio::select! {
-                            _ = session.stop.cancelled() => bail!("已取消连接"),
-                            r = ssh::connect(&login, None, &session) => r
-                        }
-                    })?)
-                } else {
-                    None
-                };
+                let (route, socket) = rt.block_on(async {
+                    tokio::select! {
+                        _ = session.stop.cancelled()=>bail!("已取消连接"),
+                        r=connection::select(&config,&target_ssh,via.as_ref(),&session)=>r
+                    }
+                })?;
                 let bridge = Bridge {
                     desktop: worker,
                     session: session.clone(),
                     runtime: rt,
                     target: (config.host.clone(), config.port),
-                    jump,
+                    route,
+                    prepared: Mutex::new(socket),
+                    forward: Default::default(),
                 };
-                if let Some(size) = run(&config, &bridge, true)? {
+                let mut ready = Some(route_tx);
+                if let Some(size) = run(&config, &bridge, true, &mut ready)? {
                     session.send(Event::Status(
                         "远端在调整分辨率时中断，正在重新连接…".into(),
                     ));
@@ -221,25 +263,36 @@ pub fn start(
                         .local_scaling
                         .store(true, std::sync::atomic::Ordering::Release);
                     if !session.stop.is_cancelled() {
-                        run(&Config { size, ..config }, &bridge, false)?;
+                        run(&Config { size, ..config }, &bridge, false, &mut ready)?;
                     }
                 }
                 Ok(())
             })();
-            session.send(Event::End(match result {
-                Ok(()) => "桌面连接已关闭".into(),
-                Err(e) => format!("{e:#}"),
-            }));
+            match result {
+                Err(e) if !session.stop.is_cancelled() => session.send(Event::Failed {
+                    message: e.to_string(),
+                    details: format!("{e:#}"),
+                }),
+                _ => session.send(Event::End("桌面连接已关闭".into())),
+            }
             session.stop.cancel();
         })?;
-    Ok(DesktopSession {
-        desktop,
-        stop,
-        threads: vec![io, clipboard],
-    })
+    Ok((
+        DesktopSession {
+            desktop,
+            stop,
+            threads: vec![io, clipboard],
+        },
+        route_rx,
+    ))
 }
 
-fn run(config: &Config, bridge: &Bridge, dynamic: bool) -> Result<Option<[u16; 2]>> {
+fn run(
+    config: &Config,
+    bridge: &Bridge,
+    dynamic: bool,
+    ready: &mut Option<oneshot::Sender<Route>>,
+) -> Result<Option<[u16; 2]>> {
     let host = CString::new(config.host.as_str())?;
     let user = CString::new(config.user.as_str())?;
     let domain = CString::new(config.domain.as_str())?;
@@ -261,7 +314,8 @@ fn run(config: &Config, bridge: &Bridge, dynamic: bool) -> Result<Option<[u16; 2
         port: config.port,
         width: config.size[0],
         height: config.size[1],
-        tunnel: bridge.jump.is_some().into(),
+        tunnel: (!matches!(bridge.route, Route::Direct)).into(),
+        prepared: bridge.prepared.lock().is_some().into(),
     };
     // SAFETY: FreeRDP copies the strings. All callbacks are joined by context_free
     // before the borrowed Bridge goes out of scope. Only abort is called concurrently.
@@ -279,19 +333,25 @@ fn run(config: &Config, bridge: &Bridge, dynamic: bool) -> Result<Option<[u16; 2
     });
     let ctx = ptr.as_ptr();
     let result = (|| -> Result<Option<[u16; 2]>> {
-        ensure!(
-            unsafe { z_connect(ctx) } != 0,
-            "RDP 连接失败 · {}",
-            last_error(ctx)
-        );
-        bridge.session.send(Event::Status(
-            if dynamic {
-                "桌面已连接"
-            } else {
-                "桌面已重连 · 本地缩放"
-            }
-            .into(),
-        ));
+        bridge.session.send(Event::Status(format!(
+            "正在验证远程桌面账户 · {}",
+            bridge.route.label()
+        )));
+        if unsafe { z_connect(ctx) } == 0 {
+            return Err(last_error(ctx, bridge, "RDP 连接失败"));
+        }
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(bridge.route.clone());
+        }
+        let status = if dynamic {
+            "桌面已连接"
+        } else {
+            "桌面已重连 · 本地缩放"
+        };
+        bridge.session.send(Event::Connected(format!(
+            "{status} · {}",
+            bridge.route.label()
+        )));
         let desktop = &bridge.desktop;
         let mut held = VecDeque::new();
         let mut waiting = false;
@@ -366,7 +426,7 @@ fn run(config: &Config, bridge: &Bridge, dynamic: bool) -> Result<Option<[u16; 2
                     {
                         return Ok(Some(size));
                     }
-                    bail!("桌面连接已结束 · {}", last_error(ctx));
+                    return Err(last_error(ctx, bridge, "桌面连接已中断"));
                 }
                 break;
             }
@@ -404,13 +464,67 @@ fn c_string(s: *const c_char) -> String {
     // SAFETY: callers receive NUL-terminated strings from FreeRDP.
     unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
 }
-fn last_error(ctx: *mut c_void) -> String {
-    c_string(unsafe { z_error(ctx) })
+fn last_error(ctx: *mut c_void, bridge: &Bridge, fallback: &'static str) -> anyhow::Error {
+    // SAFETY: the RDP thread reads these public getters before freeing its context.
+    let (code, server) = unsafe { (z_error_code(ctx), z_server_error(ctx)) };
+    let name = c_string(unsafe { freerdp_get_last_error_name(code) });
+    let mut details = format!(
+        "目标 {}:{} · {}",
+        bridge.target.0,
+        bridge.target.1,
+        bridge.route.label()
+    );
+    if code != 0 {
+        let text = c_string(unsafe { freerdp_get_last_error_string(code) });
+        details.push_str(&format!("\nFreeRDP {name} (0x{code:08X}) · {text}"));
+    } else {
+        details.push_str("\nFreeRDP 未提供连接错误码");
+    }
+    if server != 0 {
+        let symbol = c_string(unsafe { freerdp_get_error_info_name(server) });
+        details.push_str(&format!("\n服务端 {symbol} (0x{server:08X})"));
+    }
+    let mut message = connection::reason(&name, fallback).to_owned();
+    let forward = bridge.forward.lock();
+    if let Some((host, port)) = &forward.redirected {
+        details.push_str(&format!("\nRDP 重定向目标 {host}:{port}"));
+    }
+    if let Some(cause) = &forward.error {
+        details.push_str(&format!("\nSSH 转发 · {cause}"));
+        message = "SSH 已登录，但远程桌面端口转发失败".into();
+    }
+    anyhow::anyhow!(details).context(message)
+}
+
+fn raw_socket(socket: std::net::TcpStream) -> c_int {
+    #[cfg(unix)]
+    {
+        std::os::fd::IntoRawFd::into_raw_fd(socket)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, IntoRawSocket};
+        let Ok(raw) = i32::try_from(socket.as_raw_socket()) else {
+            return -1;
+        };
+        let _ = socket.into_raw_socket();
+        raw
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn z_take_socket(state: &Bridge, host: *const c_char, port: c_int) -> c_int {
+    if !c_string(host).eq_ignore_ascii_case(&state.target.0) || port != i32::from(state.target.1) {
+        return -1;
+    }
+    state.prepared.lock().take().map_or(-1, raw_socket)
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn z_verify(
     state: &Bridge,
+    host: *const c_char,
+    port: u16,
     fingerprint: *const c_char,
     subject: *const c_char,
 ) -> c_int {
@@ -418,44 +532,44 @@ extern "C" fn z_verify(
         .runtime
         .block_on(state.session.trust(format!(
             "首次连接 RDP {}:{}\n{}\n{}\n请核对证书指纹。",
-            state.target.0,
-            state.target.1,
+            c_string(host),
+            port,
             c_string(subject),
             c_string(fingerprint)
         )))
         .into()
 }
 #[unsafe(no_mangle)]
-extern "C" fn z_tunnel_socket(state: &Bridge) -> c_int {
-    let Some(jump) = &state.jump else {
-        return -1;
-    };
-    let result = state.runtime.block_on(async { tokio::select! {
-        _ = state.session.stop.cancelled() => bail!("已取消隧道"),
-        result = ssh::tunnel_socket(jump,&state.target.0,state.target.1,&state.session) => result
-    }});
+extern "C" fn z_tunnel_socket(state: &Bridge, host: *const c_char, port: c_int) -> c_int {
+    let host = c_string(host);
+    let result = state.runtime.block_on(async {
+        let port = u16::try_from(port).context("RDP 转发端口无效")?;
+        ensure!(!host.is_empty() && port != 0, "RDP 转发目标为空或端口无效");
+        let (original_host, original_port) = &state.target;
+        let redirected = !host.eq_ignore_ascii_case(original_host) || port != *original_port;
+        state.forward.lock().redirected = redirected.then(|| (host.clone(), port));
+        let forward =
+            state
+                .route
+                .forward((original_host, *original_port), &host, port, &state.session);
+        tokio::select! {
+            _ = state.session.stop.cancelled() => bail!("已取消隧道"),
+            result = forward => result,
+        }
+    });
+    let mut status = state.forward.lock();
     match result {
         Ok(socket) => {
-            #[cfg(unix)]
-            {
-                std::os::fd::IntoRawFd::into_raw_fd(socket)
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::{AsRawSocket, IntoRawSocket};
-                let Ok(raw) = i32::try_from(socket.as_raw_socket()) else {
-                    return -1;
-                };
-                let _ = socket.into_raw_socket();
-                raw
-            }
+            status.error = None;
+            raw_socket(socket)
         }
         Err(e) => {
-            state.session.error(format!("SSH 隧道失败 · {e:#}"));
+            status.error = Some(format!("{e:#}"));
             -1
         }
     }
 }
+
 #[unsafe(no_mangle)]
 extern "C" fn z_frame(
     state: &Bridge,
@@ -501,6 +615,9 @@ extern "C" fn z_frame(
         },
     );
     drop(frame);
+    if !*state.session.foreground.read() {
+        return;
+    }
     #[cfg(target_os = "linux")]
     if let Some(wake) = state.desktop.native_wake.lock().as_ref() {
         let _ = wake.try_send(());
@@ -540,4 +657,29 @@ extern "C" fn z_clip_event(
         delivered: None,
         data: bytes,
     }));
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    #[test]
+    fn accepts_qualified_usernames_without_overriding_a_conflicting_domain() {
+        let mut config = Config {
+            host: "host".into(),
+            port: 3389,
+            user: r"LAB\alice".into(),
+            domain: String::new(),
+            password: Default::default(),
+            share: None,
+            size: [1280, 720],
+        };
+        config.normalize_login().unwrap();
+        assert_eq!((&*config.user, &*config.domain), ("alice", "LAB"));
+        config.user = r"OTHER\alice".into();
+        assert!(config.normalize_login().is_err());
+        config.domain.clear();
+        config.user = "alice@lab.example".into();
+        config.normalize_login().unwrap();
+        assert_eq!((&*config.user, &*config.domain), ("alice@lab.example", ""));
+    }
 }

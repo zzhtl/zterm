@@ -8,9 +8,12 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
+    sync::watch,
     time::timeout,
 };
 use zeroize::Zeroizing;
+
+mod handshake;
 
 #[derive(Clone)]
 pub struct Login {
@@ -27,11 +30,16 @@ pub struct HostKey {
     port: u16,
     store: PathBuf,
     session: Session,
+    confirming: Option<watch::Sender<bool>>,
 }
 
 impl client::Handler for HostKey {
     type Error = anyhow::Error;
     async fn check_server_key(&mut self, presented: &PublicKeyOrCertificate) -> Result<bool> {
+        let confirming = self.confirming.take();
+        if confirming.as_ref().is_some_and(watch::Sender::is_closed) {
+            return Ok(false);
+        }
         let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
             bail!("SSH 主机使用证书，请配置普通主机公钥");
         };
@@ -49,7 +57,20 @@ impl client::Handler for HostKey {
             self.port,
             key.fingerprint(keys::HashAlg::Sha256)
         );
-        if !self.session.trust(message).await {
+        let accepted = if let Some(confirming) = confirming {
+            if confirming.send(true).is_err() {
+                return Ok(false);
+            }
+            let answer = tokio::select! {
+                answer = self.session.trust(message) => answer,
+                _ = confirming.closed() => false,
+            };
+            let _ = confirming.send(false);
+            answer
+        } else {
+            self.session.trust(message).await
+        };
+        if !accepted {
             return Ok(false);
         }
         keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.store)?;
@@ -57,13 +78,17 @@ impl client::Handler for HostKey {
     }
 }
 
+const HANDSHAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn connect(
     login: &Login,
     jump: Option<&Connection>,
     session: &Session,
 ) -> Result<Connection> {
     let dirs = directories::ProjectDirs::from("", "", "zterm").context("找不到用户配置目录")?;
+    let (confirming, dialog) = watch::channel(false);
     let check = HostKey {
+        confirming: Some(confirming),
         host: login.host.clone(),
         port: login.port,
         store: dirs.config_dir().join("known_hosts"),
@@ -79,7 +104,14 @@ pub async fn connect(
             jump.channel_open_direct_tcpip(&login.host, login.port.into(), "127.0.0.1", 0),
         )
         .await??;
-        client::connect_stream(config, ch.into_stream(), check).await?
+        handshake::connect(
+            config,
+            ch.into_stream(),
+            check,
+            dialog,
+            HANDSHAKE_IDLE_TIMEOUT,
+        )
+        .await?
     } else {
         let tcp = timeout(
             Duration::from_secs(15),
@@ -87,7 +119,7 @@ pub async fn connect(
         )
         .await??;
         tcp.set_nodelay(true)?;
-        client::connect_stream(config, tcp, check).await?
+        handshake::connect(config, tcp, check, dialog, HANDSHAKE_IDLE_TIMEOUT).await?
     };
     let auth = if let Some(path) = &login.key {
         let key = keys::load_secret_key(
@@ -104,7 +136,12 @@ pub async fn connect(
             .authenticate_password(&login.user, login.secret.as_str())
             .await?
     };
-    ensure!(auth.success(), "SSH 身份验证失败");
+    if !auth.success() {
+        if login.key.is_some() {
+            bail!("SSH 公钥认证被拒绝，请核对 SSH 用户名和私钥");
+        }
+        bail!("SSH 密码认证被拒绝，请核对 SSH 用户名、密码以及服务器是否允许密码登录");
+    }
     Ok(Arc::new(handle))
 }
 

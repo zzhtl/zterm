@@ -20,12 +20,16 @@ use winit::{
 pub enum Target {
     Desktop(Arc<Desktop>, [usize; 2]),
     Terminal(Arc<Terminal>),
-    Files(crossbeam_channel::Sender<crate::files::Shortcut>),
 }
 #[derive(Default)]
 pub struct Router {
     target: Option<Target>,
     rect: RectPixels,
+    files: Option<(
+        crossbeam_channel::Sender<crate::files::Shortcut>,
+        RectPixels,
+    )>,
+    files_active: bool,
     cursor: [f64; 2],
     active: bool,
     keys: BTreeSet<u16>,
@@ -41,17 +45,35 @@ struct RectPixels {
     width: f64,
     height: f64,
 }
-impl Router {
-    pub fn view(&mut self, target: Target, rect: Rect, scale: f32) {
+impl RectPixels {
+    fn new(rect: Rect, scale: f32) -> Self {
         let point = rect.min * scale;
         let size = rect.size() * scale;
-        self.rect = RectPixels {
+        Self {
             left: point.x.into(),
             top: point.y.into(),
             width: size.x.into(),
             height: size.y.into(),
-        };
-        if self.target.is_none() {
+        }
+    }
+    fn contains(&self, [x, y]: [f64; 2]) -> bool {
+        x >= self.left && y >= self.top && x < self.left + self.width && y < self.top + self.height
+    }
+}
+impl Router {
+    pub fn file_view(
+        &mut self,
+        view: Option<(crossbeam_channel::Sender<crate::files::Shortcut>, Rect)>,
+        scale: f32,
+    ) {
+        self.files = view.map(|(tx, rect)| (tx, RectPixels::new(rect, scale)));
+        if self.files.is_none() {
+            self.files_active = false;
+        }
+    }
+    pub fn view(&mut self, target: Target, rect: Rect, scale: f32) {
+        self.rect = RectPixels::new(rect, scale);
+        if self.target.is_none() && !self.files_active {
             self.active = true;
         }
         self.target = Some(target);
@@ -60,12 +82,11 @@ impl Router {
         self.release();
         self.active = false;
         self.target = None;
+        self.files = None;
+        self.files_active = false;
     }
     fn inside(&self) -> bool {
-        self.cursor[0] >= self.rect.left
-            && self.cursor[1] >= self.rect.top
-            && self.cursor[0] < self.rect.left + self.rect.width
-            && self.cursor[1] < self.rect.top + self.rect.height
+        self.rect.contains(self.cursor)
     }
     fn position(&self, size: [usize; 2]) -> [u16; 2] {
         let scale = |v: f64, lo: f64, len: f64, n: usize| {
@@ -99,7 +120,7 @@ impl Router {
                 self.active = false;
             }
             WindowEvent::Focused(true) => {
-                self.active = self.target.is_some();
+                self.active = self.target.is_some() && !self.files_active;
                 if let Some(Target::Desktop(d, _)) = &self.target {
                     d.refresh_clipboard();
                 }
@@ -117,7 +138,11 @@ impl Router {
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state.is_pressed();
                 if down {
-                    self.active = self.inside();
+                    self.files_active = self
+                        .files
+                        .as_ref()
+                        .is_some_and(|(_, r)| r.contains(self.cursor));
+                    self.active = self.target.is_some() && !self.files_active && self.inside();
                     if !self.active {
                         self.release();
                         return false;
@@ -162,6 +187,26 @@ impl Router {
                     return true;
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } if self.files_active => {
+                if let Some((tx, _)) = &self.files
+                    && (self.modifiers.control_key() || self.modifiers.super_key())
+                    && let PhysicalKey::Code(code @ (KeyCode::KeyC | KeyCode::KeyV)) =
+                        event.physical_key
+                {
+                    if event.state.is_pressed() && !event.repeat {
+                        let key = if code == KeyCode::KeyV {
+                            crate::files::Shortcut::Paste
+                        } else {
+                            crate::files::Shortcut::Copy
+                        };
+                        let _ = tx.send(key);
+                        if let Some(s) = &self.session {
+                            s.ui.request_repaint();
+                        }
+                    }
+                    return true;
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if self.active => match &self.target {
                 Some(Target::Desktop(d, _)) => {
                     if let PhysicalKey::Code(code) = event.physical_key
@@ -188,25 +233,6 @@ impl Router {
                     }
                     return true;
                 }
-                Some(Target::Files(tx)) => {
-                    if (self.modifiers.control_key() || self.modifiers.super_key())
-                        && let PhysicalKey::Code(code @ (KeyCode::KeyC | KeyCode::KeyV)) =
-                            event.physical_key
-                    {
-                        if event.state.is_pressed() && !event.repeat {
-                            let cmd = if code == KeyCode::KeyV {
-                                crate::files::Shortcut::Paste
-                            } else {
-                                crate::files::Shortcut::Copy
-                            };
-                            let _ = tx.send(cmd);
-                            if let Some(s) = &self.session {
-                                s.ui.request_repaint();
-                            }
-                        }
-                        return true;
-                    }
-                }
                 Some(Target::Terminal(t)) => {
                     if let Err(e) = t.key(event, self.modifiers)
                         && let Some(s) = &self.session
@@ -221,7 +247,6 @@ impl Router {
                 match &self.target {
                     Some(Target::Desktop(d, _)) => d.input(Input::Text(text.clone())),
                     Some(Target::Terminal(t)) => t.text(text),
-                    Some(Target::Files(_)) => return false,
                     None => return false,
                 }
                 return true;
