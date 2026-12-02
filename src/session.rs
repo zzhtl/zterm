@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub enum Event {
+    Edit(crate::terminal::Edit),
     Status(String),
     Connected(String),
     Error(String),

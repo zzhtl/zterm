@@ -3,9 +3,18 @@ mod app;
 mod files;
 mod input;
 mod rdp;
+mod script;
 mod session;
 mod ssh;
 mod terminal;
+
+fn name_matches(name: &str, query: &str) -> bool {
+    query.is_empty()
+        || name
+            .as_bytes()
+            .windows(query.len())
+            .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
+}
 
 fn main() -> eframe::Result {
     let router = std::sync::Arc::new(parking_lot::Mutex::new(input::Router::default()));

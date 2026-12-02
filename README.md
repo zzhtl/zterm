@@ -14,7 +14,7 @@ zterm 把远程桌面、交互终端和文件传输放在同一个原生窗口�
 
 在「新建连接」中填写 **服务器 IP、用户名、密码**，点击「连接桌面」即可。需要命令行时切换到「SSH 终端」，同样只需这三项。服务器地址也支持主机名。RDP 默认端口为 3389，SSH 为 22。自定义端口、私钥、SSH 隧道、分辨率和文件共享可在「高级选项」中设置。
 
-窗口顶部的**主机下拉列表**可以在已打开的桌面和终端间切换。选择「新建连接」打开另一台主机。切换时原会话继续运行，上传、下载和已开始的剪贴板文件传输也会继续。切回来可继续使用同一终端 Shell、桌面和文件面板。只有「断开」会关闭当前连接。
+窗口顶部的**主机下拉列表**可以在已打开的桌面和终端间切换。打开列表后输入主机名、IP、账户或协议，可同时筛选已打开会话和最近连接。选择「新建连接」打开另一台主机。切换时原会话继续运行，上传、下载和已开始的剪贴板文件传输也会继续。切回来可继续使用同一终端 Shell、桌面和文件面板。只有「断开」会关闭当前连接。
 
 成功连接的主机会出现在「最近连接」。重启后可以选中记录，补充密码或私钥口令再连接。记录存放在用户配置目录的 `zterm/hosts.json`，保存协议、地址、账户及非敏感连接选项。密码、私钥口令和本地共享目录授权不会写入记录。后台主机的剪贴板更新会等到切回时显示。跨主机粘贴可在目标桌面使用 Ctrl+V。
 
@@ -49,7 +49,14 @@ SSH 在 TCP 连通后开始等待握手响应。每次收到服务器的握手�
 - 桌面和终端会话默认展开「文件」面板，左栏显示本机目录，右栏显示目标机的 SFTP 目录。双击文件夹进入目录，单击选中文件或整个文件夹，再用「上传 →」或「← 下载」传入对侧当前目录。目录会保留子目录和空目录，符号链接和特殊文件会提示错误。只有传输成功才会显示最终名称，已有同名文件或目录会保留。切换主机时文件面板保留当前目录，正常退出程序时会等待已取消的上传清理临时文件。
 - 文件面板的上传和下载支持大文件，跨栏复制粘贴普通文件沿用 50 MiB 单文件上限。同机 SSH 隧道和 SSH 终端会复用已登录的 SSH 连接。远端未开启 SFTP 时，左栏仍可浏览，启用服务后点「刷新」可重新连接。工具栏的「文件」按钮可收起面板。
 - 只有 RDP 时，连接前选择本地共享目录，或从「文件」页选择目录并重连。远端文件管理器中的 `zterm` 驱动器可双向读写大文件。Windows 上可打开 `\\tsclient\zterm`。服务器策略须允许驱动器重定向。
-- SSH 终端支持 PTY、窗口缩放、中文、ANSI 颜色和全屏终端程序。拖选后使用 Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴，macOS 也可用 Command+C/V。Ctrl+C 会传给远端进程。
+- 点击「查找文件」，在本地或远端栏输入部分文件名可筛选当前目录，支持中文和英文大小写忽略。点击「搜索子目录」从该栏当前路径递归查找文件和文件夹，双击结果会打开所在目录并选中条目。收起「查找文件」会停止搜索并恢复目录列表。搜索跳过符号链接，达到 1,000 个结果时停止。
+
+## SSH 终端与脚本
+
+- 终端支持 PTY、窗口缩放、中文、ANSI 颜色和全屏终端程序。拖选文字后松开鼠标即可复制，Ctrl+Shift+C 可再次复制。点「查找」或按 Ctrl+Shift+F（macOS 也可用 Command+F）搜索当前终端的回滚历史。在查找框用 Enter / Shift+Enter 跳到下一处或上一处，Esc 返回终端。
+- Ctrl+Shift+V 粘贴命令，macOS 也可用 Command+C/V。复制一条命令时，末尾附带的换行会被去掉，按 Enter 才会执行。多行内容先进入可编辑预览，点「发送到终端」后按远端程序的粘贴模式处理。在启用了括号粘贴的 Shell 中可以继续编辑并按 Enter 执行。Ctrl+C 仍然传给远端进程。
+- 连接 SSH 终端后，点「运行脚本」，核对目标主机，粘贴 Shell 正文或选择本地 UTF-8 脚本，选择 sh 或 bash 后点「执行」。脚本在该账户的新进程中运行，解释器需已安装。执行期间可以继续使用原终端、传输文件或切换主机，每个会话可同时运行一个脚本。
+- 结果显示退出码或终止原因，标准输出和标准错误按到达顺序写入本机私有临时文件。预览可翻阅末尾 1 MiB，点「完整日志」可从头分页查看，结束后可「另存完整输出」。收起面板会保留任务和结果，「关闭结果」或关闭会话会清理临时日志。
 
 ## 从源码构建
 
@@ -85,6 +92,8 @@ GitHub Actions 在 Linux、Windows 和 Apple Silicon macOS 运行器上分别执
 | `wrong_rdp_password_reports_code_without_trying_ssh` | 为隔离测试账户显式设置 `ZTERM_TEST_BAD_RDP_PASSWORD`，验证认证被拒时的提示和原始错误码。 |
 | `transfer_selected_folders_both_ways` | 使用上述 SSH 测试账户和可写目录，检查整目录上传、下载、空目录和同名保护。 |
 | `background_transfer_navigation_and_shutdown_cleanup` | 使用本机隔离的 SSH/SFTP 测试服务，并设置同一文件系统上可写的 `ZTERM_TEST_REMOTE_DIR`，验证后台上传期间的目录切换和退出清理。 |
+| `sftp_recursive_search_reuses_connection_and_locates` | 使用回环 SSH/SFTP 测试账户和同一文件系统上的 `ZTERM_TEST_REMOTE_DIR`，核对递归结果的父目录与选中名称。 |
+| `script_exec_duplex_complete_output_and_disconnect` | 使用带 sh、bash 的回环 SSH 测试账户，验证 stdout、stderr、非零退出、100 MiB 完整日志、另存内容和中断状态。 |
 | `ssh_silent_banner_times_out` | 在本机临时端口接受 TCP、读完客户端标识后保持静默，检查约 5 秒后出现超时提示、服务端读到连接关闭。 |
 | `ssh_slow_host_confirmation_can_still_login` | 在全新的测试配置目录中设置 SSH 测试账户及已核对的 `ZTERM_TEST_SSH_FP`，等待 17 秒再接受指纹，验证远端命令能够执行。 |
 | `rdp_broker_redirect_via_ssh` | 使用下述单次重定向代理、SSH 跳板和后端桌面，检查两个证书的目标、指纹及后端画面。 |
@@ -96,7 +105,7 @@ cc tests/fixtures/echo.c -lX11 -o /tmp/zterm-echo
 cargo test --locked rdp_input_to_decoded_pixel -- --ignored --nocapture
 ```
 
-要包含窗口呈现时间，可在隔离的 X11 客户端显示器上编译 `tests/fixtures/window_latency.c`（链接 `-lX11 -lXtst`），连接该测试桌面，并以黑白方块内部的本地屏幕坐标为参数运行。它发送 64 次按键并读取客户端实际窗口像素。物理键盘、显示器扫描输出及面板响应时间需通过高速录像另测。
+要包含窗口呈现时间，可在隔离的 X11 客户端显示器上编译 `tests/fixtures/window_latency.c`（链接 `-lX11 -lXtst`），连接该测试桌面，并以黑白方块内部的本地屏幕坐标为参数运行。它发送 64 次按键并读取客户端实际窗口像素。测量 SSH 窗口回显时，可在隔离的远端终端运行 `python3 tests/fixtures/terminal_echo.py`，将同一测量工具的坐标放在终端首行前 32 个字符内，避开工具栏。需要先让客户端窗口获得键盘焦点。每组预热两次并采样 64 次，重复三组，比较各组 P95 的中位数。按 Ctrl+C 退出终端夹具。物理键盘、显示器扫描输出及面板响应时间需通过高速录像另测。
 
 ### Ubuntu 重定向测试夹具
 
@@ -110,6 +119,21 @@ cc tests/fixtures/redirect_broker.c -o /tmp/zterm-broker $(pkg-config --cflags -
 为每次试验使用全新的 `XDG_CONFIG_HOME`，在其 `zterm/known_hosts` 中预置测试跳板的可信公钥。设定 SSH、RDP 测试账户和 `ZTERM_TEST_RDP_PORT=3390`。将 `ZTERM_TEST_BROKER_FP`、`ZTERM_TEST_BACKEND_FP` 设为各测试证书的 SHA-256 指纹（冒号分隔的十六进制），`ZTERM_TEST_REDIRECT_BACKEND` 设为 `127.0.0.3:3390`。显式跳板模式使用 `ZTERM_TEST_RDP_HOST=127.0.0.1`。自动回退模式使用跳板主机名和 `ZTERM_TEST_AUTO_TUNNEL=1`。设置 `ZTERM_TEST_REJECT_BACKEND=1` 可检查拒绝后端证书会终止连接。
 
 代理末尾加 `--dns` 可测试仅跳板可解析的域名。此时在跳板将 `backend.zterm.test` 指向上述后端，后端证书应包含该 DNS 名，客户端把预期后端设为 `backend.zterm.test:3390`。标准重定向报文提供后端地址，更换端口的测试单独覆盖 SSH 转发调用。[微软 RDP 重定向报文说明](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/df3d59e6-30a8-4a36-bd2d-9d11bcd96c3e)
+
+### 文件查找与脚本执行的回显测试
+
+Ubuntu 24.04 x86-64、本机回环、1120×760 的 Xvfb 客户端窗口，文件面板展开。两版均使用 Release 构建，每组采样 64 次，表中为三组窗口 P95 的中位数。SSH 空闲对照交替切换前台窗口。递归测试通过同一 SSH 连接搜索包含 10 万个文件的目录树。脚本测试通过独立通道持续写入 100 MiB 输出。
+
+| 窗口回显场景 | 改动前 `51cee4d` | 本次实测 |
+| --- | ---: | ---: |
+| SSH 空闲 | 25.27 ms | 27.92 ms |
+| SSH，同时递归查找远端文件 | — | 26.04 ms |
+| SSH，同时运行脚本并显示输出 | — | 30.14 ms |
+| SSH，同时运行脚本并收起输出面板 | — | 26.77 ms |
+| RDP 直连 xrdp / xorgxrdp，1920×1080 | 42.07 ms | 41.73 ms |
+| RDP 直连 xrdp / VNC，1920×1080 | 74.38 ms | 74.30 ms |
+
+同机 Release 测试对 10 万条已加载的文件名完成一次子串筛选耗时 11.3 ms。脚本集成测试逐字节检查了另存的 100 MiB 输出和末尾标记。另测 FreeRDP Shadow，32 次按键到解码像素的 P95 为 188.60 ms。该后端与 xrdp / VNC 均超过 70 ms 目标。
 
 ### v0.1.0 验收记录
 

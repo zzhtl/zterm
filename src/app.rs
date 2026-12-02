@@ -1,4 +1,5 @@
 mod hosts;
+mod terminal_view;
 use crate::{
     files::{Access, FilePanel},
     input::{self, Router, Target},
@@ -19,6 +20,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use terminal_view::TerminalView;
 use tokio::{runtime::Runtime, sync::oneshot};
 use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
@@ -318,7 +320,7 @@ enum Content {
         desired: [u16; 2],
         pending: Option<([u16; 2], Instant)>,
     },
-    Terminal(Arc<Terminal>),
+    Terminal(Box<TerminalView>),
 }
 struct Live {
     content: Content,
@@ -395,6 +397,11 @@ impl Page {
                     description,
                     answer,
                 } => l.trust.push_back((description, answer)),
+                Event::Edit(edit) => {
+                    if let Content::Terminal(view) = &mut l.content {
+                        view.edit(edit);
+                    }
+                }
                 Event::Transfer(task) => {
                     l.tasks.push(task);
                     l.show_tasks = true;
@@ -416,6 +423,7 @@ pub struct App {
     active: usize,
     next_id: u64,
     history: History,
+    host_query: Option<String>,
     router: Arc<Mutex<Router>>,
     runtime: Runtime,
     file_workers: TaskTracker,
@@ -441,6 +449,7 @@ impl App {
             active: 0,
             next_id: 1,
             history,
+            host_query: None,
             file_workers: TaskTracker::new(),
             router,
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -522,7 +531,10 @@ impl App {
                         .map_err(anyhow::Error::msg)
                         .map(Access::Terminal)
                 });
-                (Content::Terminal(terminal), files)
+                (
+                    Content::Terminal(Box::new(TerminalView::new(terminal))),
+                    files,
+                )
             }
         };
         self.router.lock().session = Some(s.clone());
@@ -612,7 +624,7 @@ impl App {
         }
     }
 
-    fn selector(&self, ui: &mut egui::Ui) -> Option<Choice> {
+    fn selector(&mut self, ui: &mut egui::Ui) -> Option<Choice> {
         let mut choice = None;
         let current = &self.pages[self.active];
         let label = current
@@ -626,11 +638,19 @@ impl App {
                     current.form.host.clone()
                 }
             });
-        egui::ComboBox::from_id_salt("host-switcher")
+        let popup = egui::ComboBox::from_id_salt("host-switcher")
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(label)
             .width(245.)
             .height(360.)
             .show_ui(ui, |ui| {
+                let opening = self.host_query.is_none();
+                let query = self.host_query.get_or_insert_default();
+                let edit =
+                    ui.add(egui::TextEdit::singleline(query).hint_text("搜索主机、账户或协议"));
+                if opening {
+                    edit.request_focus();
+                }
                 for (i, page) in self.pages.iter().enumerate() {
                     if let Some(l) = &page.live {
                         let status = if l.ended {
@@ -643,6 +663,9 @@ impl App {
                             "连接中"
                         };
                         let label = l.host.label();
+                        if !crate::name_matches(&label, query) {
+                            continue;
+                        }
                         let duplicate = self.pages.iter().enumerate().any(|(other, page)| {
                             other != i
                                 && page
@@ -675,12 +698,16 @@ impl App {
                     }) {
                         continue;
                     }
+                    let label = host.label();
+                    if !crate::name_matches(&label, query) {
+                        continue;
+                    }
                     if first {
                         ui.separator();
                         ui.weak("最近连接");
                         first = false;
                     }
-                    if ui.selectable_label(false, host.label()).clicked() {
+                    if ui.selectable_label(false, label).clicked() {
                         choice = Some(Choice::Recent(i));
                     }
                 }
@@ -697,7 +724,13 @@ impl App {
                 if ui.button(draft_label).clicked() {
                     choice = Some(Choice::New);
                 }
+                if choice.is_some() {
+                    ui.close();
+                }
             });
+        if popup.inner.is_none() {
+            self.host_query = None;
+        }
         choice
     }
 }
@@ -726,6 +759,9 @@ impl eframe::App for App {
                 if let Some(l) = &mut page.live {
                     ui.separator();
                     ui.toggle_value(&mut l.show_files, "文件");
+                    if let Content::Terminal(view) = &mut l.content {
+                        view.toolbar(ui, l.connected && !l.ended);
+                    }
                     if matches!(l.content, Content::Desktop { .. }) {
                         page.form.res.combo(ui);
                     }
@@ -889,15 +925,26 @@ impl eframe::App for App {
             }
             let allow_input = !l.ended && l.trust.is_empty() && !egui::Popup::is_any_open(ctx);
             match &mut l.content {
-                Content::Terminal(t) => {
-                    let rect = ui.push_id(page.id, |ui| t.show(ui)).inner;
-                    if allow_input {
-                        self.router.lock().view(
-                            Target::Terminal(t.clone()),
+                Content::Terminal(view) => {
+                    let (rect, restore, blocked) = ui
+                        .push_id(page.id, |ui| {
+                            view.show(ui, &l.session, !l.ended, &l.host, self.runtime.handle())
+                        })
+                        .inner;
+                    let mut router = self.router.lock();
+                    if allow_input && !blocked {
+                        router.view(
+                            Target::Terminal(view.term.clone()),
                             rect,
                             ctx.pixels_per_point(),
                         );
-                        input::ime(ui, rect);
+                        let editing = !restore && ctx.output(|o| o.ime.is_some());
+                        router.keyboard_focus(editing, restore);
+                        if !editing {
+                            input::ime(ui, rect);
+                        }
+                    } else {
+                        router.clear();
                     }
                 }
                 Content::Desktop {
@@ -951,7 +998,11 @@ impl eframe::App for App {
                                 rect,
                                 ctx.pixels_per_point(),
                             );
-                            input::ime(ui, rect);
+                            let editing = ctx.output(|o| o.ime.is_some());
+                            self.router.lock().keyboard_focus(editing, false);
+                            if !editing {
+                                input::ime(ui, rect);
+                            }
                         } else {
                             self.router.lock().clear();
                         }

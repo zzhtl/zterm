@@ -1,8 +1,10 @@
+mod search;
 mod transfer;
 use crate::{session::Session, ssh};
 use anyhow::{Context, Result};
 use eframe::egui;
 use russh_sftp::client::SftpSession;
+use search::{Filter, Search, SearchPath};
 use std::{ffi::OsString, path::PathBuf};
 use tokio::{fs, runtime::Handle, sync::mpsc};
 pub use transfer::{download, upload};
@@ -37,6 +39,7 @@ enum Action {
     Download(String, PathBuf, bool),
 }
 enum Reply {
+    Connected(ssh::Connection),
     Local(PathBuf, Vec<Entry>),
     Remote(Listing),
     Unavailable(String),
@@ -124,6 +127,11 @@ pub enum Shortcut {
     Paste,
 }
 pub struct FilePanel {
+    filters: [Filter; 2],
+    show_search: bool,
+    connection: Option<ssh::Connection>,
+    runtime: Handle,
+    session: Session,
     pub keyboard: crossbeam_channel::Sender<Shortcut>,
     shortcuts: crossbeam_channel::Receiver<Shortcut>,
     actions: mpsc::UnboundedSender<Action>,
@@ -150,6 +158,7 @@ impl FilePanel {
         let local = directories::BaseDirs::new()
             .map(|d| d.home_dir().to_owned())
             .unwrap_or_else(|| ".".into());
+        let search_session = session.clone();
         let (actions, mut input) = mpsc::unbounded_channel();
         let (send, replies) = crossbeam_channel::unbounded();
         let (local_actions, mut local_input) = mpsc::unbounded_channel::<LocalAction>();
@@ -210,7 +219,10 @@ impl FilePanel {
                             opened=access.open(&session)=>opened,
                         };
                         match opened {
-                            Ok(pair) => link = Some(pair),
+                            Ok(pair) => {
+                                notify(Reply::Connected(pair.0.clone()));
+                                link = Some(pair);
+                            }
                             Err(e) => {
                                 notify(Reply::Unavailable(format!("远端 SFTP 不可用 · {e:#}")));
                                 continue;
@@ -260,6 +272,11 @@ impl FilePanel {
         );
         let (keyboard, shortcuts) = crossbeam_channel::unbounded();
         let panel = Self {
+            filters: Default::default(),
+            show_search: false,
+            runtime: runtime.clone(),
+            session: search_session,
+            connection: None,
             keyboard,
             shortcuts,
             actions,
@@ -292,6 +309,16 @@ impl FilePanel {
         // Each worker resolves Refresh after any previously queued directory change.
         let _ = self.local_actions.send(LocalAction::Refresh);
         self.send(Action::Refresh);
+    }
+    fn navigate(&mut self, dir: SearchPath, select: Option<OsString>) {
+        let side = usize::from(matches!(dir, SearchPath::Remote(_)));
+        let filter = &mut self.filters[side];
+        filter.navigation();
+        filter.locate = select.map(|name| (dir.clone(), name));
+        match dir {
+            SearchPath::Local(path) => self.browse_local(path),
+            SearchPath::Remote(path) => self.send(Action::Remote(path)),
+        }
     }
     fn local_selection(&self) -> Option<PathBuf> {
         self.left_selection
@@ -343,22 +370,39 @@ impl FilePanel {
     pub fn poll(&mut self) {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
+                Reply::Connected(conn) => self.connection = Some(conn),
                 Reply::Unavailable(e) => {
                     self.ready = false;
                     self.message = e;
                     self.right_selection = None;
                     self.remote.entries.clear();
+                    self.connection = None;
+                    self.filters[1].navigation();
                 }
                 Reply::Local(p, l) => {
+                    if self.local != p {
+                        self.filters[0].search = None;
+                    }
+                    self.filters[0].listed(
+                        &SearchPath::Local(p.clone()),
+                        &l,
+                        &mut self.left_selection,
+                    );
                     self.local = p;
                     self.left = l;
-                    self.left_selection = None;
                 }
                 Reply::Remote(l) => {
                     self.ready = true;
                     self.message.clear();
+                    if self.remote.path != l.path {
+                        self.filters[1].search = None;
+                    }
+                    self.filters[1].listed(
+                        &SearchPath::Remote(l.path.clone()),
+                        &l.entries,
+                        &mut self.right_selection,
+                    );
                     self.remote = l;
-                    self.right_selection = None;
                 }
                 Reply::Refresh => self.refresh(),
                 Reply::Error(e) => self.message = e,
@@ -410,10 +454,16 @@ impl FilePanel {
             if ui.button("本地目录…").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
             {
-                self.browse_local(p);
+                self.navigate(SearchPath::Local(p), None);
             }
             if ui.button("刷新").clicked() {
                 self.refresh();
+            }
+            if ui.toggle_value(&mut self.show_search, "查找文件").changed() && !self.show_search
+            {
+                for filter in &mut self.filters {
+                    filter.navigation();
+                }
             }
         });
         if !self.message.is_empty() {
@@ -434,9 +484,9 @@ impl FilePanel {
                     {
                         self.active_remote = remote;
                         if remote {
-                            self.send(Action::Remote(child(&path, "..")));
+                            self.navigate(SearchPath::Remote(child(&path, "..")), None);
                         } else if let Some(p) = self.local.parent() {
-                            self.browse_local(p.into());
+                            self.navigate(SearchPath::Local(p.into()), None);
                         }
                     }
                     if ui
@@ -448,7 +498,7 @@ impl FilePanel {
                     {
                         self.active_remote = remote;
                     }
-                    ui.label(path);
+                    ui.add(egui::Label::new(path).truncate());
                 });
                 let entries = if remote {
                     &self.remote.entries
@@ -460,43 +510,109 @@ impl FilePanel {
                 } else {
                     &mut self.left_selection
                 };
-                let mut open = None;
-                egui::ScrollArea::vertical().id_salt(side).show_rows(
-                    ui,
-                    22.,
-                    entries.len(),
-                    |ui, rows| {
-                        for i in rows {
-                            let e = &entries[i];
-                            let label = if e.dir {
-                                format!("{}/", e.name.to_string_lossy())
-                            } else {
-                                e.name.to_string_lossy().into_owned()
-                            };
-                            let row = ui.selectable_label(*selected == Some(i), label);
-                            let row = if e.dir {
-                                row.on_hover_text("双击进入目录")
-                            } else {
-                                row.on_hover_text(format!("{} B", e.size))
-                            };
-                            if row.clicked() {
-                                self.active_remote = remote;
-                                *selected = Some(i);
-                            }
-                            if row.double_clicked() && e.dir {
-                                open = Some(e.name.clone());
-                            }
+                let root = || {
+                    if remote {
+                        SearchPath::Remote(self.remote.path.clone())
+                    } else {
+                        SearchPath::Local(self.local.clone())
+                    }
+                };
+                let filter = &mut self.filters[side];
+                if self.show_search {
+                    ui.horizontal(|ui| {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut filter.text)
+                                .id_salt(("filter", side))
+                                .desired_width((ui.available_width() - 100.).max(60.))
+                                .hint_text("筛选文件名"),
+                        );
+                        if response.changed() {
+                            filter.search = None;
+                            filter.rebuild(entries, selected);
+                            self.active_remote = remote;
                         }
-                    },
-                );
+                        if ui
+                            .add_enabled(
+                                !filter.text.is_empty() && (!remote || live && self.ready),
+                                egui::Button::new("搜索子目录"),
+                            )
+                            .clicked()
+                        {
+                            *selected = None;
+                            filter.search = Some(Search::start(
+                                &self.runtime,
+                                &self.session,
+                                root(),
+                                self.connection.clone(),
+                                filter.text.clone(),
+                            ));
+                        }
+                    });
+                }
+                if let Some(search) = &mut filter.search {
+                    let back = ui.horizontal(|ui| search.controls(ui)).inner;
+                    let mut location = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("results", side))
+                        .show_rows(ui, 22., search.hits.len(), |ui, rows| {
+                            for i in rows {
+                                let hit = &search.hits[i];
+                                if ui
+                                    .selectable_label(false, hit.label().as_ref())
+                                    .on_hover_text("双击定位到所在目录")
+                                    .double_clicked()
+                                {
+                                    location = hit.location(&root());
+                                }
+                            }
+                        });
+                    if back {
+                        filter.search = None;
+                    }
+                    if let Some((dir, name)) = location {
+                        self.active_remote = remote;
+                        self.navigate(dir, Some(name));
+                    }
+                    continue;
+                }
+                let mut open = None;
+                let mut scroll = egui::ScrollArea::vertical().id_salt(side);
+                if let Some(index) = filter.scroll_to.take() {
+                    scroll = scroll
+                        .vertical_scroll_offset(index as f32 * (22. + ui.spacing().item_spacing.y));
+                }
+                scroll.show_rows(ui, 22., filter.len(entries), |ui, rows| {
+                    for i in rows {
+                        let i = filter.index(i);
+                        let e = &entries[i];
+                        let label = if e.dir {
+                            format!("{}/", e.name.to_string_lossy())
+                        } else {
+                            e.name.to_string_lossy().into_owned()
+                        };
+                        let row = ui.selectable_label(*selected == Some(i), label);
+                        let row = if e.dir {
+                            row.on_hover_text("双击进入目录")
+                        } else {
+                            row.on_hover_text(format!("{} B", e.size))
+                        };
+                        if row.clicked() {
+                            self.active_remote = remote;
+                            *selected = Some(i);
+                        }
+                        if row.double_clicked() && e.dir {
+                            open = Some(e.name.clone());
+                        }
+                    }
+                });
                 if let Some(name) = open {
                     if remote {
-                        self.send(Action::Remote(child(
-                            &self.remote.path,
-                            &name.to_string_lossy(),
-                        )));
+                        self.navigate(
+                            SearchPath::Remote(child(&self.remote.path, &name.to_string_lossy())),
+                            None,
+                        );
                     } else {
-                        self.browse_local(self.local.join(name));
+                        self.navigate(SearchPath::Local(self.local.join(name)), None);
                     }
                 }
             }

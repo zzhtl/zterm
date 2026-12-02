@@ -30,6 +30,7 @@ pub struct Router {
         RectPixels,
     )>,
     files_active: bool,
+    editor_active: bool,
     cursor: [f64; 2],
     active: bool,
     keys: BTreeSet<u16>,
@@ -78,10 +79,21 @@ impl Router {
         }
         self.target = Some(target);
     }
+    pub fn keyboard_focus(&mut self, editor: bool, return_to_terminal: bool) {
+        if editor && !self.editor_active {
+            self.release();
+        }
+        self.editor_active = editor;
+        if return_to_terminal {
+            self.active = self.target.is_some();
+            self.files_active = false;
+        }
+    }
     pub fn clear(&mut self) {
         self.release();
         self.active = false;
         self.target = None;
+        self.editor_active = false;
         self.files = None;
         self.files_active = false;
     }
@@ -187,6 +199,9 @@ impl Router {
                     return true;
                 }
             }
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if self.editor_active => {
+                return false;
+            }
             WindowEvent::KeyboardInput { event, .. } if self.files_active => {
                 if let Some((tx, _)) = &self.files
                     && (self.modifiers.control_key() || self.modifiers.super_key())
@@ -234,10 +249,19 @@ impl Router {
                     return true;
                 }
                 Some(Target::Terminal(t)) => {
-                    if let Err(e) = t.key(event, self.modifiers)
-                        && let Some(s) = &self.session
-                    {
-                        s.error(e.to_string());
+                    match t.key(event, self.modifiers) {
+                        Ok(Some(edit)) => {
+                            self.editor_active = true;
+                            if let Some(s) = &self.session {
+                                s.send(crate::session::Event::Edit(edit));
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(s) = &self.session {
+                                s.error(e.to_string());
+                            }
+                        }
+                        Ok(None) => (),
                     }
                     return true;
                 }

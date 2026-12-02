@@ -1,3 +1,4 @@
+mod find;
 use crate::{
     session::{Event, Session},
     ssh,
@@ -13,6 +14,7 @@ use alacritty_terminal::{
 };
 use anyhow::{Result, bail};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
+pub use find::Find;
 use parking_lot::Mutex;
 use russh::ChannelMsg;
 use std::sync::Arc;
@@ -54,9 +56,36 @@ impl EventListener for Listener {
         }
     }
 }
+pub enum Edit {
+    Find,
+    Preview(String),
+}
+
+#[derive(Debug, PartialEq)]
+enum ClipboardText {
+    Single(String),
+    Multi(String),
+}
+
+impl ClipboardText {
+    fn classify(mut text: String) -> Self {
+        if text.contains('\r') {
+            text = text.replace("\r\n", "\n").replace('\r', "\n");
+        }
+        if let Some(first) = text.find('\n') {
+            if first + 1 != text.len() {
+                return Self::Multi(text);
+            }
+            text.truncate(first);
+        }
+        Self::Single(text)
+    }
+}
+
 pub struct Terminal {
     grid: Mutex<Term<Listener>>,
     input: mpsc::UnboundedSender<Input>,
+    pub connection: Mutex<Option<ssh::Connection>>,
 }
 pub type Connected = oneshot::Receiver<std::result::Result<ssh::Connection, String>>;
 impl Terminal {
@@ -76,6 +105,7 @@ impl Terminal {
         let term = Arc::new(Self {
             grid: Mutex::new(grid),
             input,
+            connection: Default::default(),
         });
         let worker = term.clone();
         rt.spawn(async move {
@@ -89,6 +119,7 @@ impl Terminal {
                     None
                 };
                 let connection = ssh::connect(&login, via.as_ref(), &session).await?;
+                *worker.connection.lock() = Some(connection.clone());
                 let _ = tx.send(Ok(connection.clone()));
                 worker.run(&connection, rx, &session).await
             };
@@ -96,6 +127,7 @@ impl Terminal {
                 _=session.stop.cancelled()=>Ok(()),
                 result=connect=>result,
             };
+            worker.connection.lock().take();
             match result {
                 Ok(()) => session.send(Event::End("终端连接已关闭".into())),
                 Err(e) => session.send(Event::Failed {
@@ -151,7 +183,7 @@ impl Terminal {
     pub fn text(&self, text: &str) {
         let _ = self.input.send(Input::Data(text.as_bytes().into()));
     }
-    fn paste(&self, text: &str) {
+    pub fn paste(&self, text: &str) {
         if self.grid.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             self.text(&format!(
                 "\x1b[200~{}\x1b[201~",
@@ -161,32 +193,44 @@ impl Terminal {
             self.text(&text.replace("\r\n", "\n").replace('\n', "\r"));
         }
     }
-    pub fn key(&self, event: &KeyEvent, mods: ModifiersState) -> Result<()> {
+    pub fn key(&self, event: &KeyEvent, mods: ModifiersState) -> Result<Option<Edit>> {
         if !event.state.is_pressed() {
-            return Ok(());
+            return Ok(None);
         }
         let shortcut = mods.control_key() && mods.shift_key() || mods.super_key();
         if let Key::Character(s) = &event.logical_key {
+            if shortcut && s.eq_ignore_ascii_case("f") && !event.repeat {
+                return Ok(Some(Edit::Find));
+            }
             if shortcut && s.eq_ignore_ascii_case("c") {
-                if let Some(text) = self.grid.lock().selection_to_string() {
+                let selection = self.grid.lock().selection_to_string();
+                if let Some(text) = selection {
                     crate::rdp::clipboard::set_text(text)?;
                 }
-                return Ok(());
+                return Ok(None);
             }
             if shortcut && s.eq_ignore_ascii_case("v") {
-                self.paste(&arboard::Clipboard::new()?.get_text()?);
-                return Ok(());
+                if !event.repeat {
+                    match ClipboardText::classify(arboard::Clipboard::new()?.get_text()?) {
+                        ClipboardText::Single(text) => self.paste(&text),
+                        ClipboardText::Multi(text) => return Ok(Some(Edit::Preview(text))),
+                    }
+                }
+                return Ok(None);
             }
             if mods.control_key() && s.len() == 1 {
                 let c = s.as_bytes()[0].to_ascii_uppercase();
                 if (b'@'..=b'_').contains(&c) || c == b' ' {
                     let _ = self.input.send(Input::Data(vec![c & 31]));
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
         use NamedKey::*;
-        let app_cursor = self.grid.lock().mode().contains(TermMode::APP_CURSOR);
+        let app_cursor = matches!(
+            event.logical_key,
+            Key::Named(ArrowUp | ArrowDown | ArrowLeft | ArrowRight)
+        ) && self.grid.lock().mode().contains(TermMode::APP_CURSOR);
         let text = match event.logical_key.as_ref() {
             Key::Named(Enter) => "\r",
             Key::Named(Backspace) => "\x7f",
@@ -222,15 +266,19 @@ impl Terminal {
             _ => event.text.as_deref().unwrap_or_default(),
         };
         if !text.is_empty() {
-            self.grid.lock().scroll_display(Scroll::Bottom);
+            let mut grid = self.grid.lock();
+            if grid.grid().display_offset() != 0 {
+                grid.scroll_display(Scroll::Bottom);
+            }
+            drop(grid);
             if mods.alt_key() && !mods.control_key() {
                 self.text("\x1b");
             }
             self.text(text);
         }
-        Ok(())
+        Ok(None)
     }
-    pub fn show(&self, ui: &mut egui::Ui) -> Rect {
+    pub fn show(&self, ui: &mut egui::Ui, mut find: Option<&mut Find>, session: &Session) -> Rect {
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.)),
             egui::Sense::click_and_drag(),
@@ -246,7 +294,18 @@ impl Terminal {
         let mut grid = self.grid.lock();
         if grid.columns() != size.cols || grid.screen_lines() != size.rows {
             grid.resize(size);
+            if let Some(find) = find.as_deref_mut() {
+                find.resized();
+            }
             let _ = self.input.send(Input::Resize(size));
+        }
+        if let Some(find) = find
+            && find.pending()
+        {
+            if find.step(&mut grid) {
+                ui.ctx().request_repaint();
+            }
+            parking_lot::MutexGuard::bump(&mut grid);
         }
         if response.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
@@ -254,63 +313,104 @@ impl Terminal {
                 grid.scroll_display(Scroll::Delta((scroll / cell.y).round() as i32));
             }
         }
-        let point = |p: Pos2| {
-            Point::new(
-                Line(
-                    ((p.y - rect.top()) / cell.y).clamp(0., size.rows as f32 - 1.) as i32
-                        - grid.grid().display_offset() as i32,
-                ),
-                Column(((p.x - rect.left()) / cell.x).clamp(0., size.cols as f32 - 1.) as usize),
-            )
+        let anchor = |p: Pos2| {
+            let x = (p.x - rect.left()) / cell.x;
+            let col = Column(x.clamp(0., size.cols as f32 - 1.) as usize);
+            let row = ((p.y - rect.top()) / cell.y).clamp(0., size.rows as f32 - 1.) as i32;
+            let point = Point::new(Line(row - grid.grid().display_offset() as i32), col);
+            let side = if x - (col.0 as f32) < 0.5 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            (point, side)
         };
-        let origin = ui.input(|i| i.pointer.press_origin()).map(point);
-        let pointer = response.interact_pointer_pos().map(point);
-        if response.drag_started()
-            && let Some(pt) = origin
+        let origin = ui.input(|i| i.pointer.press_origin()).map(anchor);
+        let pointer = response.interact_pointer_pos().map(anchor);
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some((point, side)) = origin
         {
-            grid.selection = Some(Selection::new(SelectionType::Simple, pt, Side::Left));
+            grid.selection = Some(Selection::new(SelectionType::Simple, point, side));
         }
-        if response.dragged()
-            && let Some(pt) = pointer
+        let released = response.drag_stopped_by(egui::PointerButton::Primary);
+        if (response.dragged_by(egui::PointerButton::Primary) || released)
+            && let Some((point, side)) = pointer
             && let Some(sel) = &mut grid.selection
         {
-            sel.update(pt, Side::Right);
+            sel.update(point, side);
         }
         if response.clicked() {
             grid.selection = None;
         }
+        let copied = released.then(|| grid.selection_to_string()).flatten();
         let content = grid.renderable_content();
         let bg = color(Color::Named(NamedColor::Background));
         painter.rect_filled(rect, 0., bg);
-        for indexed in content.display_iter {
-            let pos = rect.min
-                + Vec2::new(
-                    indexed.point.column.0 as f32 * cell.x,
-                    (indexed.point.line.0 + content.display_offset as i32) as f32 * cell.y,
-                );
-            let mut fg = color(indexed.fg);
-            let mut back = color(indexed.bg);
-            if indexed.flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut back);
-            }
-            if content.selection.is_some_and(|s| s.contains(indexed.point)) {
-                back = Color32::from_rgb(49, 86, 114);
-            }
-            if back != bg {
-                painter.rect_filled(Rect::from_min_size(pos, cell), 0., back);
-            }
-            if indexed.c != ' '
-                && !indexed
-                    .flags
-                    .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
-            {
-                let mut glyph = indexed.c.to_string();
-                if let Some(extra) = indexed.zerowidth() {
-                    glyph.extend(extra);
+        // Batch background spans and glyphs under a single font-atlas lock. Most
+        // cells in an interactive shell only contribute the default background.
+        let mut backgrounds = egui::Mesh::default();
+        let glyphs = ui.fonts_mut(|fonts| {
+            let mut glyphs = Vec::new();
+            let mut ascii: [Option<Arc<egui::Galley>>; 128] = [const { None }; 128];
+            for row in 0..size.rows {
+                let line = Line(row as i32 - content.display_offset as i32);
+                let y = rect.top() + row as f32 * cell.y;
+                let mut span_start = 0;
+                let mut span_color = bg;
+                let mut finish_span = |start: usize, end: usize, fill| {
+                    if fill != bg {
+                        let left = rect.left() + start as f32 * cell.x;
+                        let right = rect.left() + end as f32 * cell.x;
+                        backgrounds.add_colored_rect(
+                            Rect::from_min_max(egui::pos2(left, y), egui::pos2(right, y + cell.y)),
+                            fill,
+                        );
+                    }
+                };
+                for (col, c) in grid.grid()[line][..].iter().enumerate() {
+                    let inverse = c.flags.contains(Flags::INVERSE);
+                    let mut back = color(if inverse { c.fg } else { c.bg });
+                    if content
+                        .selection
+                        .is_some_and(|s| s.contains(Point::new(line, Column(col))))
+                    {
+                        back = Color32::from_rgb(49, 86, 114);
+                    }
+                    if back != span_color {
+                        finish_span(span_start, col, span_color);
+                        span_start = col;
+                        span_color = back;
+                    }
+                    if c.c == ' ' || c.flags.intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let mut layout = || {
+                        let mut text = c.c.to_string();
+                        if let Some(extra) = c.zerowidth() {
+                            text.extend(extra);
+                        }
+                        fonts.layout_no_wrap(text, font.clone(), Color32::PLACEHOLDER)
+                    };
+                    let galley = if c.c.is_ascii() && c.zerowidth().is_none() {
+                        ascii[c.c as usize].get_or_insert_with(layout).clone()
+                    } else {
+                        layout()
+                    };
+                    let pos = egui::pos2(rect.left() + col as f32 * cell.x, y);
+                    glyphs.push(egui::Shape::galley(
+                        pos,
+                        galley,
+                        color(if inverse { c.bg } else { c.fg }),
+                    ));
                 }
-                painter.text(pos, egui::Align2::LEFT_TOP, glyph, font.clone(), fg);
+                finish_span(span_start, size.cols, span_color);
             }
+            glyphs
+        });
+        if !backgrounds.is_empty() {
+            painter.add(egui::Shape::mesh(backgrounds));
         }
+        painter.extend(glyphs);
         if content.cursor.shape != CursorShape::Hidden {
             let pt = content.cursor.point;
             let pos = rect.min
@@ -323,7 +423,16 @@ impl Terminal {
                 egui::Stroke::new(2_f32, Color32::LIGHT_GREEN),
             );
         }
+        drop(grid);
+        if let Some(text) = copied.filter(|s| !s.is_empty())
+            && let Err(e) = crate::rdp::clipboard::set_text(text)
+        {
+            session.error(e.to_string());
+        }
         rect
+    }
+    pub fn clear_selection(&self) {
+        self.grid.lock().selection = None;
     }
 }
 fn color(c: Color) -> Color32 {
@@ -348,4 +457,52 @@ fn color(c: Color) -> Color32 {
         _ => 0xd5dae0,
     };
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_multiline_input_respects_remote_paste_mode() {
+        let (input, mut rx) = mpsc::unbounded_channel();
+        let grid = Term::new(
+            Config::default(),
+            &Size { cols: 80, rows: 24 },
+            Listener(input.clone()),
+        );
+        let term = Terminal {
+            grid: Mutex::new(grid),
+            input,
+            connection: Default::default(),
+        };
+        term.paste("one\n  two\n");
+        assert!(matches!(rx.try_recv(), Ok(Input::Data(bytes)) if bytes == b"one\r  two\r"));
+        let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        parser.advance(&mut *term.grid.lock(), b"\x1b[?2004h");
+        term.paste("one\n  two\n");
+        assert!(
+            matches!(rx.try_recv(), Ok(Input::Data(bytes)) if bytes == b"\x1b[200~one\n  two\n\x1b[201~")
+        );
+    }
+
+    #[test]
+    fn classifies_clipboard_line_endings_without_losing_script_whitespace() {
+        for input in ["echo ok", "echo ok\n", "echo ok\r\n", "echo ok\r"] {
+            assert_eq!(
+                ClipboardText::classify(input.into()),
+                ClipboardText::Single("echo ok".into())
+            );
+        }
+        for input in ["one\r\n  two\r\n\r\n", "one\r  two\n\n"] {
+            assert_eq!(
+                ClipboardText::classify(input.into()),
+                ClipboardText::Multi("one\n  two\n\n".into())
+            );
+        }
+        assert_eq!(
+            ClipboardText::classify("a\n\n".into()),
+            ClipboardText::Multi("a\n\n".into())
+        );
+    }
 }
