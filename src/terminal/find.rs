@@ -3,7 +3,10 @@ use super::{
 };
 use alacritty_terminal::index::Boundary;
 use eframe::egui;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub struct Find {
@@ -59,7 +62,9 @@ impl Find {
                     field.request_focus();
                 }
             }
-            if self.found == Some(false) {
+            if self.scan.is_some() {
+                ui.weak("正在查找…");
+            } else if self.found == Some(false) {
                 ui.weak("未找到");
             }
             close || ui.small_button("关闭查找").clicked()
@@ -67,7 +72,8 @@ impl Find {
         .inner
     }
 
-    pub(super) fn step(&mut self, term: &mut Term<Listener>) -> bool {
+    pub(super) fn step(&mut self, term: &mut Term<Listener>) {
+        let frame_start = Instant::now();
         if let Some(reverse) = self.request.take() {
             let previous = if self.found == Some(true) {
                 term.selection.as_ref().and_then(|s| s.to_range(term))
@@ -89,21 +95,26 @@ impl Find {
                 (!self.query.is_empty()).then(|| Scan::new(&self.query, start, reverse, term));
         }
         let Some(scan) = &mut self.scan else {
-            return false;
+            return;
         };
-        if let Some((start, end)) = scan.step(term) {
-            let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
-            selection.update(end, Side::Right);
-            term.selection = Some(selection);
-            term.scroll_to_point(start);
-            self.found = Some(true);
-        } else if scan.remaining == 0 {
-            self.found = Some(false);
-        } else {
-            return true;
+        loop {
+            if let Some((start, end)) = scan.step(term) {
+                let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+                selection.update(end, Side::Right);
+                term.selection = Some(selection);
+                term.scroll_to_point(start);
+                self.found = Some(true);
+                break;
+            }
+            if scan.remaining == 0 {
+                self.found = Some(false);
+                break;
+            }
+            if frame_start.elapsed() >= Duration::from_millis(1) {
+                return;
+            }
         }
         self.scan = None;
-        false
     }
 }
 
@@ -185,19 +196,27 @@ impl Scan {
                     return hit;
                 }
             }
-            self.next = if self.reverse {
-                p.sub(term, Boundary::None, 1)
-            } else {
-                p.add(term, Boundary::None, 1)
-            };
-            if self.next.line != p.line {
-                let left = if self.reverse { self.next } else { p };
-                if left.line == term.bottommost_line()
-                    || !term.grid()[left].flags.contains(Flags::WRAPLINE)
-                {
-                    self.matched = 0;
-                    self.points.clear();
+            // Only crossing a row needs the scrollback boundary calculation.
+            let left = if self.reverse {
+                if p.column.0 > 0 {
+                    self.next.column -= 1;
+                    continue;
                 }
+                self.next = p.sub(term, Boundary::None, 1);
+                self.next
+            } else {
+                if p.column < term.last_column() {
+                    self.next.column += 1;
+                    continue;
+                }
+                self.next = p.add(term, Boundary::None, 1);
+                p
+            };
+            if left.line == term.bottommost_line()
+                || !term.grid()[left].flags.contains(Flags::WRAPLINE)
+            {
+                self.matched = 0;
+                self.points.clear();
             }
         }
         None
@@ -232,7 +251,9 @@ mod tests {
         };
         let mut next = |reverse| {
             find.request = Some(reverse);
-            while find.step(&mut term) {}
+            while find.pending() {
+                find.step(&mut term);
+            }
             assert_eq!(term.selection_to_string().as_deref(), Some("中[.]e\u{301}"));
             term.selection
                 .as_ref()
@@ -259,17 +280,44 @@ mod tests {
         let src = format!("{}中文abc\r\ndef", "x".repeat(16383));
         parser.advance(&mut term, src.as_bytes());
         term.scroll_display(super::super::Scroll::Top);
+        let start = Point::new(term.topmost_line(), Column(0));
+        let mut scan = Scan::new("x中文abc", start, false, &term);
+        assert!(scan.step(&term).is_none());
         let mut find = Find {
-            query: "x中文abc".into(),
-            request: Some(false),
+            scan: Some(scan),
             ..Default::default()
         };
-        assert!(find.step(&mut term));
-        while find.step(&mut term) {}
+        while find.pending() {
+            find.step(&mut term);
+        }
         assert_eq!(term.selection_to_string().as_deref(), Some("x中文abc"));
         find.query = "abcdef".into();
         find.request = Some(true);
-        while find.step(&mut term) {}
+        while find.pending() {
+            find.step(&mut term);
+        }
         assert_eq!(find.found, Some(false));
+    }
+
+    #[test]
+    fn wrapping_a_one_row_grid_does_not_join_its_ends() {
+        let mut term = Term::new(
+            Config::default(),
+            &Size { cols: 4, rows: 1 },
+            Listener(mpsc::unbounded_channel().0),
+        );
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(&mut term, b"abcd");
+        for reverse in [false, true] {
+            let mut find = Find {
+                query: "da".into(),
+                request: Some(reverse),
+                ..Default::default()
+            };
+            while find.pending() {
+                find.step(&mut term);
+            }
+            assert_eq!(find.found, Some(false));
+        }
     }
 }

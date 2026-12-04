@@ -82,6 +82,13 @@ impl ClipboardText {
     }
 }
 
+fn wheel_lines(remainder: &mut f32, delta: f32, line_height: f32) -> i32 {
+    let points = *remainder + delta;
+    let lines = (points / line_height).round();
+    *remainder = points - lines * line_height;
+    lines as i32
+}
+
 pub struct Terminal {
     grid: Mutex<Term<Listener>>,
     input: mpsc::UnboundedSender<Input>,
@@ -193,8 +200,37 @@ impl Terminal {
             self.text(&text.replace("\r\n", "\n").replace('\n', "\r"));
         }
     }
-    pub fn key(&self, event: &KeyEvent, mods: ModifiersState) -> Result<Option<Edit>> {
+
+    fn scroll_key(&self, key: &Key, mods: ModifiersState) -> bool {
+        if mods != ModifiersState::SHIFT {
+            return false;
+        }
+        let scroll = match key {
+            Key::Named(NamedKey::PageUp) => Scroll::PageUp,
+            Key::Named(NamedKey::PageDown) => Scroll::PageDown,
+            Key::Named(NamedKey::Home) => Scroll::Top,
+            Key::Named(NamedKey::End) => Scroll::Bottom,
+            _ => return false,
+        };
+        let mut grid = self.grid.lock();
+        if grid.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        grid.scroll_display(scroll);
+        true
+    }
+
+    pub fn key(
+        &self,
+        event: &KeyEvent,
+        mods: ModifiersState,
+        ui: &egui::Context,
+    ) -> Result<Option<Edit>> {
         if !event.state.is_pressed() {
+            return Ok(None);
+        }
+        if self.scroll_key(&event.logical_key, mods) {
+            ui.request_repaint();
             return Ok(None);
         }
         let shortcut = mods.control_key() && mods.shift_key() || mods.super_key();
@@ -269,6 +305,7 @@ impl Terminal {
             let mut grid = self.grid.lock();
             if grid.grid().display_offset() != 0 {
                 grid.scroll_display(Scroll::Bottom);
+                ui.request_repaint();
             }
             drop(grid);
             if mods.alt_key() && !mods.control_key() {
@@ -278,7 +315,13 @@ impl Terminal {
         }
         Ok(None)
     }
-    pub fn show(&self, ui: &mut egui::Ui, mut find: Option<&mut Find>, session: &Session) -> Rect {
+    pub fn show(
+        &self,
+        ui: &mut egui::Ui,
+        mut find: Option<&mut Find>,
+        wheel_remainder: &mut f32,
+        session: &Session,
+    ) -> Rect {
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.)),
             egui::Sense::click_and_drag(),
@@ -302,15 +345,18 @@ impl Terminal {
         if let Some(find) = find
             && find.pending()
         {
-            if find.step(&mut grid) {
-                ui.ctx().request_repaint();
-            }
+            find.step(&mut grid);
+            // The find bar is painted before the grid and needs the final result too.
+            ui.ctx().request_repaint();
             parking_lot::MutexGuard::bump(&mut grid);
         }
         if response.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll.abs() >= 1. {
-                grid.scroll_display(Scroll::Delta((scroll / cell.y).round() as i32));
+            if scroll != 0. {
+                let lines = wheel_lines(wheel_remainder, scroll, cell.y);
+                if lines != 0 {
+                    grid.scroll_display(Scroll::Delta(lines));
+                }
             }
         }
         let anchor = |p: Pos2| {
@@ -462,6 +508,52 @@ fn color(c: Color) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touchpad_deltas_accumulate_across_frames_in_both_directions() {
+        let mut remainder = 0.;
+        for delta in [0.5, -0.5] {
+            let lines: i32 = (0..40)
+                .map(|_| wheel_lines(&mut remainder, delta, 20.))
+                .sum();
+            assert_eq!(lines, delta.signum() as i32);
+            assert_eq!(remainder, 0.);
+        }
+        assert_eq!(wheel_lines(&mut remainder, 14., 20.), 1);
+        assert_eq!(wheel_lines(&mut remainder, 26., 20.), 1);
+    }
+
+    #[test]
+    fn shift_navigation_scrolls_only_the_primary_screen() {
+        let (input, _rx) = mpsc::unbounded_channel();
+        let mut grid = Term::new(
+            Config::default(),
+            &Size { cols: 20, rows: 4 },
+            Listener(input.clone()),
+        );
+        let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        parser.advance(&mut grid, &b"line\r\n".repeat(20));
+        let history = grid.history_size();
+        let term = Terminal {
+            grid: Mutex::new(grid),
+            input,
+            connection: Default::default(),
+        };
+        for (key, offset) in [
+            (NamedKey::PageUp, 4),
+            (NamedKey::Home, history),
+            (NamedKey::PageDown, history - 4),
+            (NamedKey::End, 0),
+        ] {
+            assert!(term.scroll_key(&Key::Named(key), ModifiersState::SHIFT));
+            assert_eq!(term.grid.lock().grid().display_offset(), offset);
+        }
+        let page = Key::Named(NamedKey::PageUp);
+        assert!(!term.scroll_key(&page, ModifiersState::empty()));
+        assert!(!term.scroll_key(&page, ModifiersState::SHIFT | ModifiersState::CONTROL));
+        parser.advance(&mut *term.grid.lock(), b"\x1b[?1049h");
+        assert!(!term.scroll_key(&page, ModifiersState::SHIFT));
+    }
 
     #[test]
     fn confirmed_multiline_input_respects_remote_paste_mode() {

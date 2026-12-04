@@ -1,4 +1,4 @@
-use super::{Entry, child};
+use super::{Entry, child, entry_order};
 use crate::{name_matches, session::Session, ssh};
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender};
@@ -66,13 +66,25 @@ impl Filter {
         self.indices.clear();
     }
 
-    pub fn listed(&mut self, root: &SearchPath, entries: &[Entry], selected: &mut Option<usize>) {
-        *selected = None;
+    pub fn listed(
+        &mut self,
+        root: &SearchPath,
+        previous: Option<&[Entry]>,
+        entries: &[Entry],
+        selected: &mut Option<usize>,
+    ) {
+        if previous.is_none() {
+            self.search = None;
+        }
         if self.locate.as_ref().is_some_and(|(dir, _)| dir == root)
             && let Some((_, name)) = self.locate.take()
         {
             *selected = entries.iter().position(|e| e.name == name);
             self.scroll_to = *selected;
+        } else {
+            *selected = selected
+                .and_then(|i| previous?.get(i))
+                .and_then(|old| entries.binary_search_by(|e| entry_order(e, old)).ok());
         }
         self.rebuild(entries, selected);
     }

@@ -59,7 +59,7 @@ async fn local_list(path: PathBuf) -> Result<Reply> {
             });
         }
     }
-    sort(&mut entries);
+    entries.sort_by(entry_order);
     Ok(Reply::Local(path, entries))
 }
 async fn remote_list(fs: &SftpSession, path: &str) -> Result<Reply> {
@@ -79,11 +79,11 @@ async fn remote_list(fs: &SftpSession, path: &str) -> Result<Reply> {
             })
         })
         .collect::<Vec<_>>();
-    sort(&mut entries);
+    entries.sort_by(entry_order);
     Ok(Reply::Remote(Listing { path, entries }))
 }
-fn sort(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
+fn entry_order(a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name))
 }
 
 fn session_error(error: &anyhow::Error) -> bool {
@@ -380,11 +380,9 @@ impl FilePanel {
                     self.filters[1].navigation();
                 }
                 Reply::Local(p, l) => {
-                    if self.local != p {
-                        self.filters[0].search = None;
-                    }
                     self.filters[0].listed(
                         &SearchPath::Local(p.clone()),
+                        (self.local == p).then_some(&self.left),
                         &l,
                         &mut self.left_selection,
                     );
@@ -394,11 +392,9 @@ impl FilePanel {
                 Reply::Remote(l) => {
                     self.ready = true;
                     self.message.clear();
-                    if self.remote.path != l.path {
-                        self.filters[1].search = None;
-                    }
                     self.filters[1].listed(
                         &SearchPath::Remote(l.path.clone()),
+                        (self.remote.path == l.path).then_some(&self.remote.entries),
                         &l.entries,
                         &mut self.right_selection,
                     );
@@ -623,6 +619,57 @@ impl FilePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refreshed_listing_preserves_the_latest_visible_selection_in_the_same_directory() {
+        let session = Session::new(&Default::default()).0;
+        let mut panel = FilePanel::start(
+            &Handle::current(),
+            &tokio_util::task::TaskTracker::new(),
+            session,
+            std::future::pending(),
+        );
+        let (send, replies) = crossbeam_channel::unbounded();
+        panel.replies = replies;
+        let list = |path: &str, names: &[&str]| {
+            let entries = names
+                .iter()
+                .map(|&name| Entry {
+                    name: name.into(),
+                    dir: false,
+                    size: 0,
+                })
+                .collect();
+            send.send(Reply::Remote(Listing {
+                path: path.into(),
+                entries,
+            }))
+            .unwrap();
+        };
+
+        list("/a", &["first", "last"]);
+        panel.poll();
+        panel.right_selection = Some(0);
+        list("/a", &["added", "first", "last"]);
+        panel.right_selection = Some(1); // Click while the refresh reply is queued.
+        panel.poll();
+        assert_eq!(panel.remote_selection().as_deref(), Some("/a/last"));
+
+        list("/b", &["last"]);
+        panel.poll();
+        assert_eq!(panel.right_selection, None);
+        panel.right_selection = Some(0);
+        list("/b", &["other"]);
+        panel.poll();
+        assert_eq!(panel.right_selection, None);
+
+        panel.right_selection = Some(0);
+        panel.filters[1].text = "missing".into();
+        list("/b", &["other"]);
+        panel.poll();
+        assert_eq!(panel.right_selection, None);
+    }
+
     #[test]
     #[ignore = "requires a loopback OpenSSH fixture with ZTERM_TEST_REMOTE_DIR on the same filesystem"]
     fn background_transfer_navigation_and_shutdown_cleanup() -> Result<()> {

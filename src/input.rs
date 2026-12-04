@@ -249,18 +249,15 @@ impl Router {
                     return true;
                 }
                 Some(Target::Terminal(t)) => {
-                    match t.key(event, self.modifiers) {
+                    let Some(session) = &self.session else {
+                        return false;
+                    };
+                    match t.key(event, self.modifiers, &session.ui) {
                         Ok(Some(edit)) => {
                             self.editor_active = true;
-                            if let Some(s) = &self.session {
-                                s.send(crate::session::Event::Edit(edit));
-                            }
+                            session.send(crate::session::Event::Edit(edit));
                         }
-                        Err(e) => {
-                            if let Some(s) = &self.session {
-                                s.error(e.to_string());
-                            }
-                        }
+                        Err(e) => session.error(e.to_string()),
                         Ok(None) => (),
                     }
                     return true;

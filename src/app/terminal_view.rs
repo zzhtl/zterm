@@ -11,6 +11,7 @@ use tokio::runtime::Handle;
 pub(super) struct TerminalView {
     pub term: Arc<Terminal>,
     find: Option<Find>,
+    wheel_remainder: f32,
     preview: Option<String>,
     pub script: Panel,
 }
@@ -20,6 +21,7 @@ impl TerminalView {
         Self {
             term,
             find: None,
+            wheel_remainder: 0.,
             preview: None,
             script: Default::default(),
         }
@@ -64,7 +66,9 @@ impl TerminalView {
             self.term.clear_selection();
             restore = true;
         }
-        let rect = self.term.show(ui, self.find.as_mut(), session);
+        let rect = self
+            .term
+            .show(ui, self.find.as_mut(), &mut self.wheel_remainder, session);
         let blocked = self.preview.is_some();
         if let Some(text) = &mut self.preview {
             let modal = egui::Modal::new(ui.id().with("paste-preview")).show(ui.ctx(), |ui| {
